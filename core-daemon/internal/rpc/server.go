@@ -405,8 +405,10 @@ type Server struct {
 	onAppsScanWaitHook        func()
 	onLateScanReconcileHook   func(runtimeGen uint64, updated bool)
 
-	urlTestMu     sync.Mutex
-	urlTestCancel context.CancelFunc
+	urlTestMu       sync.Mutex
+	urlTestCancel   context.CancelFunc
+	macProbes       context.Context
+	cancelMacProbes context.CancelFunc
 
 	refreshMu             sync.Mutex
 	refreshingGroups      map[int64]bool
@@ -1873,6 +1875,7 @@ func (s *Server) currentStatusWithSettingsAndRev(settings model.AppSettings, rev
 	return model.CoreStatus{
 		MacNetwork:           model.DesktopNetwork(),
 		ProxyRecoveryPending: proxyPending,
+		MacStopDeferred:      s.macStopDeferred,
 		State:                s.state,
 		StatusRevision:       rev,
 		ServerInstanceId:     s.instanceID,
@@ -2275,9 +2278,17 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 		controllerWarning = opts.preservedWarning
 	}
 	profiles := runtimeProfiles(srcStore, built, activeID, effectiveController.Enabled)
+	modes := s.macModesForStart(srcStore, coreSettings, activeID, built)
 	var startErr error
 	if s.macStops.Load() != 0 {
 		startErr = errMacStartCancelled
+	} else if modes != nil {
+		startErr = s.engine.StartMacModes(modes, settings.OutboundMode, effectiveController, profiles)
+		if startErr != nil && s.macStops.Load() == 0 {
+			// An optional branch may have become unavailable. Start only the
+			// requested configuration, with all its normal checks intact.
+			startErr = s.engine.StartWithNetworkMode(built.ConfigJSON, effectiveController, profiles, settings.TunEnabled)
+		}
 	} else {
 		startErr = s.engine.StartWithNetworkMode(built.ConfigJSON, effectiveController, profiles, settings.TunEnabled)
 	}
@@ -2480,8 +2491,10 @@ func (s *Server) stopEngine() error {
 	// Revoke permission to reconnect even if a failed network recovery
 	// requires keeping the current listener reachable for another attempt.
 	if model.IsMacRelease() && s.state != model.StateStopped {
+		// restoreBeforeStopLocked publishes the failure snapshot itself. Mark
+		// the original intent first so every retry button sees the same action.
+		s.macStopDeferred = true
 		if err := s.restoreBeforeStopLocked(); err != nil {
-			s.macStopDeferred = true
 			return err
 		}
 	}
@@ -2512,6 +2525,8 @@ func (s *Server) stopEngine() error {
 	_ = s.settleTrafficSnapshot(time.Now(), true, true)
 	err := errors.Join(proxyErr, s.engine.Stop())
 	s.state = model.StateStopped
+	s.activeProfileID = -1
+	s.activeProfile = ""
 	s.tunActive = false
 	s.activeConfigJSON = ""
 	s.activeBuilt = nil
@@ -3068,6 +3083,9 @@ func (s *Server) reloadSettingsWithRollback(previous, next model.AppSettings) er
 	if s.state != model.StateRunning {
 		return nil
 	}
+	if s.switchMacModeLocked(previous, next) {
+		return nil
+	}
 	clashChanged := next.ExternalController.Enabled != previous.ExternalController.Enabled ||
 		next.ExternalController.EffectiveHost() != previous.ExternalController.EffectiveHost() ||
 		next.ExternalController.Port != previous.ExternalController.Port ||
@@ -3279,6 +3297,10 @@ func (s *Server) applyPolicyTemplate(language string) error {
 }
 
 func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error) {
+	return s.dispatchWithContext(context.Background(), method, rawParams)
+}
+
+func (s *Server) dispatchWithContext(probeCtx context.Context, method string, rawParams json.RawMessage) (any, error) {
 	if runtime.GOOS == "darwin" {
 		switch method {
 		case "backup/export", "backup/preview", "backup/import":
@@ -3386,6 +3408,21 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 		defer s.settingsMu.Unlock()
 
 		prev := s.store.Settings()
+		// Older windows send a single-field proxy-off edit from the recovery
+		// card or tray. Finish an outstanding full Stop before saving anything.
+		// settingsMu prevents a fresh start between this check and stopCore.
+		if model.IsMacRelease() && prev.SystemProxyEnabled && !p.Settings.SystemProxyEnabled &&
+			len(p.Fields) == 1 && p.Fields[0] == "systemProxyEnabled" && len(p.TailscaleFields) == 0 {
+			s.opMu.Lock()
+			deferred := s.macStopDeferred
+			s.opMu.Unlock()
+			if deferred {
+				if err := s.stopCore(); err != nil {
+					return nil, err
+				}
+				return s.stateSnapshot(), nil
+			}
+		}
 		var candidate model.AppSettings
 		if len(p.Fields) > 0 {
 			candidate = projectAppSettingsFields(prev, p.Settings, p.Fields)
@@ -3538,7 +3575,7 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 				!slices.Equal(candidate.PerAppEntries, prev.PerAppEntries) ||
 				!slices.Equal(candidate.TunAppBundles, prev.TunAppBundles)))
 		if ctrlChanged || perAppChanged || (runtime.GOOS == "darwin" && candidate.MixedPort != prev.MixedPort) ||
-			(model.IsMacRelease() && (candidate.TunEnabled != prev.TunEnabled || (candidate.SystemProxyEnabled && runtimeRelevantChange))) {
+			(model.IsMacRelease() && (candidate.OutboundMode != prev.OutboundMode || candidate.TunEnabled != prev.TunEnabled || (candidate.SystemProxyEnabled && runtimeRelevantChange))) {
 			p.ReloadIfRun = true
 		}
 
@@ -3555,7 +3592,8 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 		if runtimeRelevantChange {
 			built, hasNodeOrDirect, buildErr := s.buildCandidateRuntimeConfig(candidate, candidate.OverrideJson)
 			if buildErr != nil {
-				if hasNodeOrDirect {
+				// Keep a healthy Direct session when no proxy profile exists.
+				if hasNodeOrDirect || (model.IsMacRelease() && isRunning && prev.OutboundMode != candidate.OutboundMode) {
 					return nil, buildErr
 				}
 				if candidate.PolicyGroupsEnabled {
@@ -3646,7 +3684,11 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 		if !p.ReloadIfRun && prev.SystemProxyEnabled != updated.SystemProxyEnabled {
 			s.opMu.Lock()
 			running := s.engine.IsRunning()
-			if running && s.manageSysProxyInCore() {
+			if s.macStopDeferred {
+				// A full Stop failed while this edit was being prepared. Roll
+				// back the preference and leave recovery to the Stop path.
+				err = errMacProxyPending
+			} else if running && s.manageSysProxyInCore() {
 				if updated.SystemProxyEnabled {
 					err = s.enableProxy(s.store, updated, s.activeConfigJSON)
 				} else {
@@ -3995,7 +4037,7 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 		if timeout <= 0 || timeout > 30*time.Second {
 			timeout = 8 * time.Second
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), timeout+2*time.Second)
+		ctx, cancel := context.WithTimeout(probeCtx, timeout+2*time.Second)
 		defer cancel()
 		return s.engine.PingTailscalePeer(ctx, p.PeerIP, timeout)
 
@@ -4745,7 +4787,7 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 		if err := json.Unmarshal(rawParams, &p); err != nil {
 			return nil, err
 		}
-		return s.runUrlTestBatch(p.ProfileIDs)
+		return s.runUrlTestBatchWithContext(probeCtx, p.ProfileIDs)
 
 	case "urltest/cancel":
 		s.urlTestMu.Lock()
@@ -4794,11 +4836,14 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 			proxyDialer = s.engine.DialerForTag(targetTag)
 			isDirectTarget = s.engine.IsOutboundDirect(targetTag)
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		ctx, cancel := context.WithTimeout(probeCtx, 12*time.Second)
 		defer cancel()
 		info, err := engine.InspectEgressIP(ctx, proxyPort, proxyDialer)
 		if err != nil {
 			return nil, err
+		}
+		if probeCtx.Err() != nil {
+			return nil, probeCtx.Err()
 		}
 		if isDirectTarget {
 			info.IsDirect = true
@@ -5180,10 +5225,13 @@ func (s *Server) dispatch(method string, rawParams json.RawMessage) (any, error)
 		if conc > 64 {
 			conc = 64
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
+		ctx, cancel := context.WithTimeout(probeCtx, 75*time.Second)
 		defer cancel()
 		var dirty int32
 		delays, err := s.engine.TestOutboundGroupStream(ctx, strings.TrimSpace(p.GroupTag), st.UrlTestUrl, timeoutMs, conc, func(tag string, ms int) {
+			if probeCtx.Err() != nil {
+				return
+			}
 			if pid, ok := topology.ParseProfileIDFromTag(tag); ok {
 				s.store.SetProfileLatencyMemory(pid, ms)
 				atomic.StoreInt32(&dirty, 1)
@@ -5783,6 +5831,10 @@ func (s *Server) checkAndAutoUpdateDueSubscriptions() int {
 }
 
 func (s *Server) runUrlTestBatch(profileIDs []int64) (any, error) {
+	return s.runUrlTestBatchWithContext(context.Background(), profileIDs)
+}
+
+func (s *Server) runUrlTestBatchWithContext(probeCtx context.Context, profileIDs []int64) (any, error) {
 	targets := make([]model.ProxyProfile, 0, len(profileIDs))
 	byTag := make(map[string]*model.ProxyProfile)
 	var tags []string
@@ -5804,12 +5856,15 @@ func (s *Server) runUrlTestBatch(profileIDs []int64) (any, error) {
 	if len(targets) == 1 && s.engine.IsRunning() {
 		pid := targets[0].ID
 		liveTag := topology.NodeTag(pid)
-		pCtx, pCancel := context.WithTimeout(context.Background(), 6*time.Second)
+		pCtx, pCancel := context.WithTimeout(probeCtx, 6*time.Second)
 		ms, found, testErr := s.engine.TestSingleOutbound(pCtx, liveTag, settings.UrlTestUrl, 5000)
 		if !found && !settings.PolicyGroupsEnabled && settings.OutboundMode != "DIRECT" && pid == settings.SelectedProfileId {
 			ms, found, testErr = s.engine.TestSingleOutbound(pCtx, "proxy", settings.UrlTestUrl, 5000)
 		}
 		pCancel()
+		if probeCtx.Err() != nil {
+			return nil, probeCtx.Err()
+		}
 		if found {
 			if testErr != nil {
 				ms = 0
@@ -5863,11 +5918,16 @@ func (s *Server) runUrlTestBatch(profileIDs []int64) (any, error) {
 		return nil, errors.New(engine.SanitizeStageError("configuration", err))
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
+	ctx, cancel := context.WithTimeout(probeCtx, 75*time.Second)
 	isMultiBatch := len(targets) > 1
 	if isMultiBatch {
 		// Only cancel previous multi-node batch runs; rapid single-node tests must never silently abort each other.
 		s.urlTestMu.Lock()
+		if probeCtx.Err() != nil {
+			s.urlTestMu.Unlock()
+			cancel()
+			return nil, probeCtx.Err()
+		}
 		if s.urlTestCancel != nil {
 			s.urlTestCancel()
 		}
@@ -5878,6 +5938,9 @@ func (s *Server) runUrlTestBatch(profileIDs []int64) (any, error) {
 
 	if len(tags) > 0 {
 		report := func(r engine.UrlTestBatchResult) {
+			if probeCtx.Err() != nil {
+				return
+			}
 			target := byTag[r.Tag]
 			if target == nil || target.ID <= 0 {
 				return
@@ -6246,6 +6309,7 @@ func containsString(list []string, target string) bool {
 }
 
 func (s *Server) stopRunningCoreOnlyLocked() {
+	s.macStopDeferred = false
 	s.runtimeGen++
 	s.clearPendingAppScanCatchup()
 	if s.winBridge != nil {

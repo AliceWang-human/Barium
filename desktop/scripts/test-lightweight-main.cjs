@@ -287,6 +287,31 @@ async function fixture(state = 'RUNNING', overrides = {}, argv = [], platform = 
   }
 }
 
+test('Mac sidebar follows native fullscreen across reloads, independently of window zoom', async () => {
+  for (const edition of ['release', 'lab']) {
+    const { win, document } = await fixture('STOPPED', {}, [], 'darwin', edition)
+    const updates = []
+    document.documentElement = { toggleAttribute(name, value) {
+      assert.equal(name, 'data-mac-fullscreen')
+      updates.push(value)
+    } }
+    let fullscreen = false
+    win.isFullScreen = () => fullscreen
+    win.webContents.emit('dom-ready')
+    win.emit('maximize')
+    assert.deepEqual(updates, [false])
+    fullscreen = true
+    win.emit('enter-full-screen')
+    win.webContents.emit('dom-ready')
+    win.emit('unmaximize')
+    fullscreen = false
+    win.emit('leave-full-screen')
+    assert.deepEqual(updates, [false, true, true, false])
+  }
+  const { win } = await fixture()
+  assert.equal(win.listenerCount('enter-full-screen'), 0)
+})
+
 test('Mac windows keep navigation local and allow only a live isolated dashboard', async () => {
   for (const edition of ['lab', 'release']) {
     const f = await fixture('STOPPED', { autoLightweight: false }, [], 'darwin', edition)

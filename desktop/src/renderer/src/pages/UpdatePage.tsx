@@ -771,7 +771,7 @@ export const UpdatePage: React.FC<{ embedded?: boolean }> = ({ embedded = false 
   const checking = phase === 'CHECKING'
   const canCheck = !checking && phase !== 'DOWNLOADING' && phase !== 'VERIFYING' && phase !== 'INSTALLING'
   const release = updateState?.release || null
-  const currentVersion = updateState?.currentVersion || meta?.appVersion || (isMacDesktop ? '1.0.0' : '0.2.4')
+  const currentVersion = updateState?.currentVersion || meta?.appVersion || (isMacDesktop ? '1.0.1' : '0.2.4')
   const currentCoreVersion = status?.singBoxVersion || '1.14.6'
 
   const majorMinor = (() => {

@@ -1,5 +1,7 @@
 # 构建 Barium
 
+[返回首页](../README.md) · [English](README.en.md) · [安装指南](../docs/guide.md)
+
 首版构建环境为 Apple 芯片 Mac、Xcode Command Line Tools、Node.js 26、npm 和 Go 1.26.10。请使用普通用户。所有命令从仓库根目录开始执行。
 
 ## 准备依赖

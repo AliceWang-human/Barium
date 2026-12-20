@@ -140,7 +140,7 @@ export const Sidebar: React.FC = () => {
       <div className={isMac ? 'min-w-[181px]' : ''}>
         {/* Brand Header + Sidebar Collapse/Hide Control */}
         <div
-          className={`hb-drag flex items-center pb-5 ${
+          className={`hb-sidebar-brand hb-drag flex items-center pb-5 ${
             isFolded ? 'flex-col gap-2.5 px-0' : 'justify-between gap-2 px-2'
           }`}
         >
@@ -321,8 +321,8 @@ export const Sidebar: React.FC = () => {
   return (
     <>
       {sidebar}
-      <div className="hb-drag fixed top-0 left-0 z-40 flex h-[52px] items-center pl-[82px]"
-        style={{ width: isHidden ? 124 : 206 }}>
+      <div className="hb-drag fixed top-0 left-0 z-40 flex h-[52px] items-center"
+        style={{ paddingLeft: 'var(--hb-mac-toggle-left)', width: isHidden ? 'var(--hb-mac-toggle-end)' : 206 }}>
         <PrismTooltip content={`${toggleLabel} (⌘B)`} placement="bottom">
           <button
             type="button"

@@ -203,9 +203,9 @@ function releaseGuide(isEn: boolean, isTw: boolean, caps: ReturnType<typeof desk
       '已有其他代理用戶端執行時，請將兩個開關都保持關閉，再按連線。在選單列複製 HTTP 或 SOCKS5 位址，貼到目標應用程式的代理設定中。',
       'If another proxy app is running, leave both switches off before connecting. Copy an HTTP or SOCKS5 address from the menu bar into the target app’s proxy settings.'),
     tipLabel: t('切换方式', '切換方式', 'Switching modes'),
-    tipBody: modes.length ? t('先在设置中安装系统权限服务，再选择一种接入方式。未连接时保存的选择在下次连接时生效。',
-      '先在設定中安裝系統權限服務，再選擇一種接入方式。未連線時儲存的選擇在下次連線時生效。',
-      'Install the system permission service in Settings, then choose one mode. When disconnected, your choice takes effect on the next connection.')
+    tipBody: modes.length ? t('未连接时只保存选择。系统代理和 TUN 只能选一种。全局只影响进入 Barium 的流量。切换 TUN 或重载配置时，已有连接可能中断。',
+      '未連線時只儲存選擇。系統代理與 TUN 只能選一種。全域只影響進入 Barium 的流量。切換 TUN 或重新載入設定時，現有連線可能中斷。',
+      'While disconnected, your choice is saved for next time. Choose either System Proxy or TUN. Global applies only to traffic that reaches Barium. Switching TUN or reloading settings can interrupt open connections.')
       : t('当前仅支持本地端口。', '目前僅支援本機連接埠。', 'Only the local port is available.')
   }
 }

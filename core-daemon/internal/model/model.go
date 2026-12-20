@@ -552,6 +552,7 @@ const (
 type CoreStatus struct {
 	MacNetwork           *MacNetwork    `json:"macNetwork,omitempty"`
 	ProxyRecoveryPending bool           `json:"proxyRecoveryPending,omitempty"`
+	MacStopDeferred      bool           `json:"macStopDeferred,omitempty"`
 	State                CoreState      `json:"state"`
 	StatusRevision       uint64         `json:"statusRevision"`
 	ServerInstanceId     string         `json:"serverInstanceId,omitempty"`

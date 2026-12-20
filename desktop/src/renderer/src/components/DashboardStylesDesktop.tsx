@@ -1,4 +1,5 @@
 import type { macProxyWarning } from '@/utils/macAccess'
+import { isMacDesktop } from '@/utils/identity'
 import React from 'react'
 import { CountryFlagSvg } from '@/components/CountryFlagSvg'
 import { CountryLandmarkArt, inferCountryCodeFromNodeName } from '@/components/CountryLandmarkArt'
@@ -39,7 +40,7 @@ export function loadDesktopDashboardStyle(): DesktopDashboardStyle {
   } catch {
     // ignore storage errors
   }
-  return 'LANDMARK'
+  return isMacDesktop ? 'CLASSIC' : 'LANDMARK'
 }
 
 export function saveDesktopDashboardStyle(style: DesktopDashboardStyle): void {
@@ -85,6 +86,8 @@ export interface DesktopDashboardViewProps {
   proxyWarning: ReturnType<typeof macProxyWarning>
   elapsedMs: number
   intakeSummary: string
+  preview: string
+  egressPlaceholder: string
   localPortText: string
   intakeItems: DesktopIntakeItem[]
   localPortPanel?: React.ReactNode
@@ -193,7 +196,7 @@ function resolveActiveHeadline(p: DesktopDashboardViewProps) {
 }
 
 // =================================================================================================
-// Style 1 (Default): LANDMARK — Desktop Widescreen Panoramic Hero Banner + 2-Column Bento Workspace
+// LANDMARK — Desktop Widescreen Panoramic Hero Banner + 2-Column Bento Workspace
 // =================================================================================================
 
 export const DesktopLandmarkBody: React.FC<DesktopDashboardViewProps> = (p) => {
@@ -356,7 +359,7 @@ export const DesktopLandmarkBody: React.FC<DesktopDashboardViewProps> = (p) => {
                     {p.strings.dashboardIntakeLabel}
                   </div>
                   <div className="mt-0.5 text-[14px] font-semibold truncate">
-                    {p.isDirectMode ? p.strings.modeDirect : p.intakeSummary}
+                    {p.intakeSummary}
                   </div>
                 </button>
 
@@ -511,6 +514,7 @@ export const DesktopFocusBody: React.FC<DesktopDashboardViewProps> = (p) => {
             <PulsingStatusDot active={p.isRunning && !p.proxyWarning} color={p.dotColor} />
             <span>{p.statusText}</span>
           </div>
+          {p.preview && <div className="mt-1 text-xs" style={{ color: 'var(--hb-text-muted)' }}>{p.preview}</div>}
           <div
             className="mt-2 text-[32px] font-bold hb-mono tabular-nums tracking-tight"
             style={{ color: p.isRunning ? 'var(--hb-text)' : 'var(--hb-text-faint)' }}
@@ -909,7 +913,7 @@ export const DesktopCompactBody: React.FC<DesktopDashboardViewProps> = (p) => {
           <div className="pb-1">
             <CompactRow
               label={p.strings.dashboardIntakeLabel}
-              value={p.isDirectMode ? p.strings.modeDirect : p.intakeSummary}
+              value={p.intakeSummary}
             />
             <CompactRow label={p.strings.dashboardProtocolLabel} value={protocolShort} />
             <CompactRow
@@ -956,8 +960,8 @@ export const DesktopStylePickerDialog: React.FC<{
   onClose: () => void
 }> = ({ open, currentStyle, isDark, strings, onSelect, onClose }) => {
   const options: { id: DesktopDashboardStyle; label: string }[] = [
-    { id: 'LANDMARK', label: strings.dashboardStyleLandmark },
     { id: 'CLASSIC', label: strings.dashboardStyleClassic },
+    { id: 'LANDMARK', label: strings.dashboardStyleLandmark },
     { id: 'FOCUS', label: strings.dashboardStyleFocus },
     { id: 'COMPACT', label: strings.dashboardStyleCompact }
   ]
@@ -1227,7 +1231,7 @@ const InlineEgressControl: React.FC<{ p: DesktopDashboardViewProps; compact?: bo
                   : maskIp(p.egressIp.ip)
                 : p.egressLoading
                   ? p.strings.egressDetecting
-                  : p.strings.egressTapToRetry}
+                  : p.egressPlaceholder}
             </span>
           </button>
           {!compact && p.qMeta && <TinyTagPill text={p.qMeta.text} accentColor={p.qMeta.color} />}

@@ -289,7 +289,7 @@ export const TailscalePage: React.FC<{ embedded?: boolean }> = ({ embedded = fal
       }
     } catch (err) {
       setPingResult(null)
-      setPingError((err as Error).message)
+      setPingError(String(err).includes('mac_probe_cancelled') ? '' : (err as Error).message)
     } finally {
       setPinging(false)
     }

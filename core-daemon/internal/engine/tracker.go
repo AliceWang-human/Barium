@@ -46,6 +46,7 @@ type trackedConnection struct {
 type TrafficTracker struct {
 	activeProfileID    int64
 	mu                 sync.RWMutex
+	stopping           bool
 	active             map[string]*trackedConnection
 	pendingApp         map[coreruntime.AppTrafficKey]*model.AppTrafficDelta
 	pendingDomain      map[string]*model.DomainTrafficDelta
@@ -101,7 +102,9 @@ func (t *TrafficTracker) buildEntry(
 	closer io.Closer,
 ) *trackedConnection {
 	entry := t.newEntry(metadata, matchedRule, matchOutbound, up, down, closer)
-	t.addEntry(entry)
+	if !t.addEntry(entry) && closer != nil {
+		_ = closer.Close()
+	}
 	return entry
 }
 
@@ -153,10 +156,14 @@ func (t *TrafficTracker) newEntry(
 	return entry
 }
 
-func (t *TrafficTracker) addEntry(entry *trackedConnection) {
+func (t *TrafficTracker) addEntry(entry *trackedConnection) bool {
 	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.stopping {
+		return false
+	}
 	t.active[entry.id] = entry
-	t.mu.Unlock()
+	return true
 }
 
 func isDirectOutbound(tag string) bool {
@@ -378,6 +385,15 @@ func (t *TrafficTracker) CloseByID(id string) bool {
 	return true
 }
 
+// Only engine shutdown permanently seals a tracker. Ordinary "close all"
+// leaves the running listener free to accept subsequent connections.
+func (t *TrafficTracker) shutdown() {
+	t.mu.Lock()
+	t.stopping = true
+	t.mu.Unlock()
+	t.CloseAll()
+}
+
 func (t *TrafficTracker) CloseAll() {
 	t.mu.RLock()
 	entries := make([]*trackedConnection, 0, len(t.active))
@@ -442,8 +458,11 @@ func (f *trackedFlow) AttachFlow(handle tun.FlowHandle) {
 	}
 	f.handle = handle
 	f.attached = true
+	accepted := f.tracker.addEntry(f.entry)
 	f.mu.Unlock()
-	f.tracker.addEntry(f.entry)
+	if !accepted {
+		_ = f.Close()
+	}
 }
 func (f *trackedFlow) CountForward(n int) { f.entry.upload.Add(int64(n)) }
 func (f *trackedFlow) CountReverse(n int) { f.entry.download.Add(int64(n)) }
@@ -468,7 +487,7 @@ func (f *trackedFlow) Close() error {
 	wasAttached := f.attached
 	f.closed = true
 	f.mu.Unlock()
-	if handle != nil {
+	if !alreadyClosed && handle != nil {
 		handle.CloseFlow()
 	}
 	if !alreadyClosed && wasAttached {

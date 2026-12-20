@@ -179,6 +179,22 @@ html.hb-tray-mode #root {
   -webkit-app-region: no-drag;
 }
 
+:root {
+  --hb-mac-toggle-left: 82px;
+  /* Reserve the button and its trailing gap when the sidebar is hidden. */
+  --hb-mac-toggle-end: calc(var(--hb-mac-toggle-left) + 32px + 10px);
+}
+
+:root[data-mac-fullscreen] {
+  /* 12px sidebar inset + 12px row padding + half the 18px navigation icon. */
+  --hb-mac-nav-center: 33px;
+  --hb-mac-toggle-left: calc(var(--hb-mac-nav-center) - 16px);
+}
+
+:root[data-mac-fullscreen] .hb-sidebar-brand {
+  padding-inline-start: calc(var(--hb-mac-toggle-left) - 12px);
+}
+
 .hb-compact-window {
   --hb-bottom-nav-space: 80px;
 }

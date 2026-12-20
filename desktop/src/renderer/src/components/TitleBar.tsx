@@ -37,7 +37,7 @@ export const TitleBar: React.FC<{
       style={{
         // Keep the title and actions on the native traffic lights' 26px centreline.
         // Leave the fixed sidebar toggle outside this title bar's drag region.
-        marginLeft: isMac && compactWindow ? 84 : isMac && sidebarHidden ? 124 : 0,
+        marginLeft: isMac && compactWindow ? 84 : isMac && sidebarHidden ? 'var(--hb-mac-toggle-end)' : 0,
         paddingLeft: isMac && (sidebarHidden || compactWindow) ? 0 : gutterX,
         paddingRight: isMac ? gutterX : 12,
         transition: isMac && !compactWindow ? 'margin-left var(--hb-dur-base) var(--hb-ease), padding-left var(--hb-dur-base) var(--hb-ease)' : undefined

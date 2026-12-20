@@ -8,6 +8,7 @@ require (
 	github.com/gofrs/uuid/v5 v5.5.1
 	github.com/hacrubin/hacbox/core-shared v0.0.0
 	github.com/metacubex/restls-client-go v0.1.9
+	github.com/miekg/dns v1.1.72
 	github.com/sagernet/sing v0.9.7-0.20261127131305-db09250ecaed
 	github.com/sagernet/sing-box v1.14.6
 	github.com/sagernet/sing-shadowtls v0.2.2-0.20261125124310-5028b2558ebf
@@ -88,7 +89,6 @@ require (
 	github.com/metacubex/utls v1.9.0-alpha.1 // indirect
 	github.com/metacubex/wireguard-go v0.0.0-20250820062549-a6cecdd7f57f // indirect
 	github.com/mholt/acmez/v3 v3.1.6 // indirect
-	github.com/miekg/dns v1.1.72 // indirect
 	github.com/mitchellh/go-ps v1.0.0 // indirect
 	github.com/openai/openai-go/v3 v3.26.0 // indirect
 	github.com/pierrec/lz4/v4 v4.1.26 // indirect

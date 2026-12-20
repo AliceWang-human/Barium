@@ -19,6 +19,7 @@ var (
 	errMacTunPermission  = errors.New("mac_tun_authorization_required: TUN requires an authorized system service")
 	errMacProxyPending   = errors.New("mac_proxy_recovery_pending: review macOS proxy settings before activating a network mode")
 	errMacStartCancelled = errors.New("mac_start_cancelled")
+	errMacProbeCancelled = errors.New("mac_probe_cancelled")
 	errMacServiceBusy    = errors.New("mac_network_busy")
 	errMacInvalidMatch   = errors.New("mac_per_app_invalid_match")
 )
@@ -128,6 +129,30 @@ func (s *Server) revokeMacService(uninstall func(string) error) error {
 func (s *Server) beginMacStop() {
 	s.macStops.Add(1)
 	s.macStopEpoch.Add(1)
+	s.urlTestMu.Lock()
+	cancel := s.cancelMacProbes
+	s.macProbes, s.cancelMacProbes = nil, nil
+	s.urlTestMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// Measurements use separate dialers and sometimes a temporary engine.
+// Capture the shared cancellation scope in wire order, before scheduling
+// the worker. An explicit measurement after Stop gets a new scope.
+func (s *Server) macProbeContext() context.Context {
+	s.urlTestMu.Lock()
+	defer s.urlTestMu.Unlock()
+	if s.macStops.Load() != 0 {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		return ctx
+	}
+	if s.macProbes == nil {
+		s.macProbes, s.cancelMacProbes = context.WithCancel(context.Background())
+	}
+	return s.macProbes
 }
 
 func (s *Server) finishMacStop() error {
@@ -159,6 +184,18 @@ func (s *Server) streamDispatch(req Request) func() (any, error) {
 					return nil, err
 				}
 				return s.stateSnapshot(), nil
+			}
+		case "egress/inspect", "urltest/batch", "policy/testGroup", "tailscale/ping":
+			ctx := s.macProbeContext()
+			return func() (any, error) {
+				if ctx.Err() != nil {
+					return nil, errMacProbeCancelled
+				}
+				result, err := s.dispatchWithContext(ctx, req.Method, req.Params)
+				if ctx.Err() != nil {
+					return nil, errMacProbeCancelled
+				}
+				return result, err
 			}
 		}
 	}

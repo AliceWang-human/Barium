@@ -23,6 +23,11 @@ func newIsolatedRPCServer(t *testing.T) *Server {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if model.IsMacRelease() {
+		if _, err := db.UpdateSettings(func(s *model.AppSettings) { s.SystemProxyEnabled = false }); err != nil {
+			t.Fatal(err)
+		}
+	}
 	return &Server{
 		store:   db,
 		engine:  engine.New(dir, t.TempDir()),

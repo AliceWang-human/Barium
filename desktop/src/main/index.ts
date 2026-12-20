@@ -449,6 +449,17 @@ function createWindow(): BrowserWindow {
   })
 
   if (isMac) {
+    // Native fullscreen hides the traffic lights. Zooming a window does not.
+    // Re-send on every document load, including renderer recovery in fullscreen.
+    const syncFullScreen = () => {
+      if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+        win.webContents.send('hacbox:window:fullScreen', win.isFullScreen())
+      }
+    }
+    win.on('enter-full-screen', syncFullScreen)
+    win.on('leave-full-screen', syncFullScreen)
+    win.webContents.on('dom-ready', syncFullScreen)
+
     // In-app routing stays in the same document. The main process loads the
     // entry point and opens approved external links via the system browser.
     win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))

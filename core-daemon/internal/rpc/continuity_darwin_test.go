@@ -78,6 +78,12 @@ func runContinuity(t *testing.T, s *Server, mode string) {
 // sides of each action. A replacement listener cannot pass this assertion.
 func persistentTunnel(t *testing.T, s *Server) func() {
 	t.Helper()
+	check, _ := persistentTunnelConn(t, s)
+	return check
+}
+
+func persistentTunnelConn(t *testing.T, s *Server) (func(), net.Conn) {
+	t.Helper()
 	origin, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -113,7 +119,7 @@ func persistentTunnel(t *testing.T, s *Server) func() {
 		}
 	}
 	check()
-	return check
+	return check, c
 }
 
 func TestMacContinuityRepeatedActions(t *testing.T) {

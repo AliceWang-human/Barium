@@ -34,6 +34,7 @@ import (
 
 type Engine struct {
 	mu         sync.Mutex
+	modes      *macModes
 	workingDir string
 	tempDir    string
 	box        *box.Box
@@ -81,6 +82,10 @@ func nullLogOutput() string {
 }
 
 func (e *Engine) newBaseContext() context.Context {
+	return e.newRoutingContext(nil)
+}
+
+func (e *Engine) newRoutingContext(modes *macModes) context.Context {
 	ctx := service.ContextWithDefaultRegistry(context.Background())
 	wd := e.workingDir
 	td := e.tempDir
@@ -93,9 +98,14 @@ func (e *Engine) newBaseContext() context.Context {
 	ctx = filemanager.WithDefault(ctx, wd, td, os.Getuid(), os.Getgid())
 	ctx = pause.WithDefaultManager(ctx)
 	ctx = service.ContextWithPtr(ctx, urltest.NewHistoryStorage())
+	var inbounds adapter.InboundRegistry = include.InboundRegistry()
+	if modes != nil {
+		ctx = service.ContextWithRegistry(ctx, &modeRegistry{service.RegistryFromContext(ctx), modes})
+		inbounds = &modeInbounds{inbounds, modes}
+	}
 	return box.Context(
 		ctx,
-		include.InboundRegistry(),
+		inbounds,
 		outboundgroup.NewOutboundRegistry(),
 		outboundgroup.NewEndpointRegistry(),
 		coreruntime.WrapDNSTransportRegistry(include.DNSTransportRegistry()),
@@ -204,13 +214,17 @@ func (e *Engine) StartWithProfiles(configJson string, external controller.Settin
 // StartWithNetworkMode takes the device-local TUN choice separately from the
 // untrusted sing-box configuration. Recheck authorization at actual startup.
 func (e *Engine) StartWithNetworkMode(configJson string, external controller.Settings, profiles controller.RuntimeProfiles, tunEnabled bool) error {
+	return e.startWithModes(configJson, external, profiles, tunEnabled, nil)
+}
+
+func (e *Engine) startWithModes(configJson string, external controller.Settings, profiles controller.RuntimeProfiles, tunEnabled bool, modes *macModes) error {
 	if err := model.CheckLabController(external); err != nil {
 		return err
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	ctx, cancel := context.WithCancel(e.newBaseContext())
+	ctx, cancel := context.WithCancel(e.newRoutingContext(modes))
 	opts, err := parseNetworkOptions(ctx, configJson, tunEnabled)
 	if err != nil {
 		cancel()
@@ -279,6 +293,7 @@ func (e *Engine) StartWithNetworkMode(configJson string, external controller.Set
 		_ = userfile.RestoreRuntimeOwnership(filepath.Dir(e.workingDir))
 	}
 	if err != nil {
+		tracker.shutdown()
 		_ = instance.Close()
 		cancel()
 		return E.Cause(err, "start sing-box instance")
@@ -286,11 +301,13 @@ func (e *Engine) StartWithNetworkMode(configJson string, external controller.Set
 
 	// A successful start includes the privileged route and DNS acknowledgement.
 	if model.IsMacRelease() && tunEnabled && !e.tunLive.Load() {
+		tracker.shutdown()
 		_ = instance.Close()
 		cancel()
 		return fmt.Errorf("mac_tun_start_failed")
 	}
 	e.box = instance
+	e.modes = modes
 	e.ctx = coreruntime.WithGroupProbeURLs(ctx, opts)
 	e.cancel = cancel
 	e.pauseMgr = service.FromContext[pause.Manager](ctx)
@@ -314,7 +331,7 @@ func (e *Engine) stopLocked() error {
 	var firstErr error
 	e.tunLive.Store(false)
 	if e.tracker != nil {
-		e.tracker.CloseAll()
+		e.tracker.shutdown()
 	}
 	if e.box != nil {
 		if err := e.box.Close(); err != nil {
@@ -331,6 +348,7 @@ func (e *Engine) stopLocked() error {
 		e.trimTimer = nil
 	}
 	e.ctx = nil
+	e.modes = nil
 	e.pauseMgr = nil
 	e.tracker = nil
 	e.primaryTag = ""
@@ -428,6 +446,10 @@ func (e *Engine) TestOutboundGroupStream(
 
 func (e *Engine) TestSingleOutbound(parentCtx context.Context, outboundTag, testURL string, timeoutMs int) (int, bool, error) {
 	e.mu.Lock()
+	if e.macDirectLocked() && strings.TrimSpace(outboundTag) != "direct" {
+		e.mu.Unlock()
+		return 0, false, nil
+	}
 	inst := e.box
 	boxCtx := e.ctx
 	e.mu.Unlock()
@@ -451,6 +473,11 @@ func (e *Engine) ProxyDialer() N.Dialer {
 // DialerForTag returns the dialer for the requested outbound/policy group tag, falling back to primaryTag.
 func (e *Engine) DialerForTag(preferredTag string) N.Dialer {
 	e.mu.Lock()
+	// A retained proxy outbound is for existing streams only in Direct mode.
+	if e.macDirectLocked() {
+		e.mu.Unlock()
+		return nil
+	}
 	inst := e.box
 	tag := strings.TrimSpace(preferredTag)
 	if tag == "" {
@@ -469,6 +496,10 @@ func (e *Engine) DialerForTag(preferredTag string) N.Dialer {
 // IsOutboundDirect reports whether the requested outbound/policy group resolves to direct.
 func (e *Engine) IsOutboundDirect(preferredTag string) bool {
 	e.mu.Lock()
+	if e.macDirectLocked() {
+		e.mu.Unlock()
+		return true
+	}
 	inst := e.box
 	tag := strings.TrimSpace(preferredTag)
 	if tag == "" {

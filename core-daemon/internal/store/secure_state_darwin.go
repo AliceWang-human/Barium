@@ -242,6 +242,9 @@ func openWithItem(dir string, item keychain.Item, edition string) (*Store, error
 	}
 	if prev == nil {
 		s.data = defaultPersistedData()
+		// Only a brand new release profile preselects System Proxy. Opening the
+		// store does not start the engine or acquire any network settings.
+		s.data.Settings.SystemProxyEnabled = model.DesktopNetwork().SystemProxy
 	} else if err = decodeState(&s.data, plain); err != nil {
 		return nil, err
 	}

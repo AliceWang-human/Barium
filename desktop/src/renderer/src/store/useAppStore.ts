@@ -220,7 +220,7 @@ interface AppStoreState {
   closeAllConnections: () => Promise<void>
   subscribeLogs: () => () => void
   clearLogs: () => Promise<void>
-  inspectEgressIp: (opts?: { force?: boolean; delayMs?: number; retryStep?: number }) => Promise<void>
+  inspectEgressIp: (opts?: { force?: boolean; manual?: boolean; delayMs?: number; retryStep?: number }) => Promise<void>
   setAppForeground: (foreground: boolean) => void
   setDashboardVisible: (visible: boolean) => void
   onHostNetworkChanged: () => void
@@ -332,7 +332,7 @@ const MAX_SNAPSHOT_RESYNC_ATTEMPTS = 5
 let coreDisconnectNotified = false
 const snapshotGuard = new SnapshotVersionGuard()
 function macRouteBusy(state: AppStoreState) {
-  return isMacDesktop && (state.coreDisconnected || !!state.macNetworkAction ||
+  return isMacDesktop && (state.coreDisconnected || !!state.macNetworkAction || !!state.status?.macStopDeferred ||
     state.status?.state === 'STARTING' || state.status?.state === 'STOPPING')
 }
 
@@ -589,18 +589,27 @@ function clearEgressTimers(): void {
   }
 }
 
-function resetMacLiveData() {
-  // Replies can arrive after the terminal status or a transport loss.
-  connectionsReqSeq++
+function macProbeCancelled(error: unknown) {
+  return isMacDesktop && String(error).includes('mac_probe_cancelled')
+}
+
+function cancelMacEgress() {
   egressProbeSeq++
   clearEgressTimers()
+  pendingEgressResync = false
   inFlightProbeKey = null
   lastEgressProbeKey = null
   lastEgressSuccessMs = 0
   egressCache.clear()
+  return { egressIp: null, egressLoading: false, egressError: null }
+}
+
+function resetMacLiveData() {
+  // Replies can arrive after the terminal status or a transport loss.
+  connectionsReqSeq++
   return {
     stats: emptyStats, trafficHistory: [], connections: [], runtimeGroups: [],
-    egressIp: null, egressLoading: false, egressError: null
+    ...cancelMacEgress()
   }
 }
 
@@ -1097,6 +1106,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       (!sameStart && (rendered.status?.state !== status?.state ||
         rendered.status?.connectedSinceMs !== status?.connectedSinceMs ||
         rendered.status?.mixedPort !== status?.mixedPort ||
+        Boolean(rendered.status?.macStopDeferred) !== Boolean(status?.macStopDeferred) ||
         Boolean(rendered.status?.proxyRecoveryPending) !== Boolean(status?.proxyRecoveryPending)))
     )) return
     if (isMacDesktop && get().coreDisconnected) return get().retryCore()
@@ -1122,7 +1132,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           return get().openTunPrompt(mode)
         }
       }
-      set({ macCommandId: command, macNetworkAction: stop ? 'stop' : 'start', dismissedMacRecovery: null })
+      set({ macCommandId: command, macNetworkAction: stop ? 'stop' : 'start', dismissedMacRecovery: null,
+        ...(stop && cancelMacEgress()) })
     }
     try {
       const snap = await window.hacbox.rpc<StateSnapshot>(stop ? 'core/stop' : 'core/start')
@@ -1150,7 +1161,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     if (perAppEdit && (macEdition !== 'release' || !desktopNetwork(macEdition, get().status?.macNetwork).perApp)) {
       return { ok: false, error: 'mac_unsupported_mode' }
     }
-    const networkEdit = perAppEdit || patch.mixedPort !== undefined || patch.systemProxyEnabled !== undefined || patch.tunEnabled !== undefined
+    const networkEdit = perAppEdit || patch.mixedPort !== undefined || patch.systemProxyEnabled !== undefined ||
+      patch.tunEnabled !== undefined || (isMacDesktop && patch.outboundMode !== undefined)
     const previousCommand = get().macCommandId
     const command = previousCommand + 1
     // A Stop supersedes an in-flight mode update. Its acknowledgement, not
@@ -1190,7 +1202,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const merged: AppSettings = { ...current, ...nextPatch }
     // Keep Mac takeover switches tied to an acknowledged configuration.
     if (isMacDesktop && networkEdit) {
-      if (get().macNetworkAction || get().macServiceAction === 'revoke' || previousCommand !== get().macCommandId ||
+      if (get().macNetworkAction || get().status?.macStopDeferred || get().macServiceAction === 'revoke' || previousCommand !== get().macCommandId ||
           get().status?.state === 'STARTING' || get().status?.state === 'STOPPING') return { ok: false, error: 'busy' }
       set({ macCommandId: command, macNetworkAction: 'mode', dismissedMacRecovery: null })
     }
@@ -1251,9 +1263,6 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       if (superseded()) return { ok: false, error: 'cancelled' }
       if (startEpoch !== connectionEpoch) return { ok: false, error: 'disconnected' }
       if (snap) get().applySnapshot(snap)
-      // Keep a failed optimistic mode selection retryable if the core also
-      // failed to answer state/get. Never undo a newer snapshot or edit.
-      else if (macModeOnly && get().settings === merged) set({ settings: current })
       return { ok: false, busyPort: busy, hostUnavailable, busyKind, busyPortNum, error: message }
     } finally {
       if (isMacDesktop && networkEdit && startEpoch === connectionEpoch && !superseded()) {
@@ -1478,7 +1487,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     try {
       await window.hacbox.rpc('urltest/batch', { profileIds })
     } catch (err) {
-      get().toast((err as Error).message, 'error')
+      if (!macProbeCancelled(err)) get().toast((err as Error).message, 'error')
     } finally {
       set((prev) => {
         const next = { ...prev.testingProfileIds }
@@ -1711,7 +1720,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       const res = await window.hacbox.rpc<{ state?: StateSnapshot }>('policy/testGroup', { groupTag, timeoutMs: 5000 })
       if (res?.state) get().applySnapshot(res.state)
     } catch (err) {
-      get().toast((err as Error).message, 'error')
+      if (!macProbeCancelled(err)) get().toast((err as Error).message, 'error')
     } finally {
       set((s) => {
         const nextGroups = { ...s.testingGroupTags }
@@ -1793,7 +1802,13 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   inspectEgressIp: async (opts) => {
-    if (isMacDesktop && get().coreDisconnected) return
+    // A forced refresh after wake or a tab change is not a user request to
+    // make a direct connection after Disconnect.
+    if (isMacDesktop) {
+      const { status, coreDisconnected, macNetworkAction } = get()
+      if (coreDisconnected || macNetworkAction === 'stop' || status?.macStopDeferred ||
+          (status?.state !== 'RUNNING' && !(status?.state === 'STOPPED' && opts?.manual))) return
+    }
     const force = Boolean(opts?.force)
     const delayMs = opts?.delayMs ?? 0
     const retryStep = opts?.retryStep ?? 0
@@ -1867,7 +1882,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         } catch (firstErr) {
           // Two-stage failure confirmation (1:1 Android CoreController.kt):
           // transient route-settle failure right after toggle/handoff silently confirms once after 1.2s
-          if (!force && retryStep === 0 && egressProbeSeq === seq) {
+          if (!force && !macProbeCancelled(firstErr) && retryStep === 0 && egressProbeSeq === seq) {
             await sleepMs(EGRESS_CONFIRM_RETRY_MS)
             if (egressProbeSeq !== seq) return
             info = await window.hacbox.rpc<EgressIpInfo>('egress/inspect', inspectParams)
@@ -1899,6 +1914,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       } catch (err) {
         if (egressProbeSeq !== seq) return
         inFlightProbeKey = null
+        if (macProbeCancelled(err)) {
+          set(cancelMacEgress())
+          return
+        }
         if (clearStaleInfo && cacheKey) {
           egressCache.delete(cacheKey)
         }
@@ -1909,7 +1928,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         }))
         // Foreground-only backoff recheck (15s -> 45s) while Dashboard is visible
         const nextDelay = EGRESS_RECHECK_DELAYS_MS[retryStep]
-        if (nextDelay && appForeground && dashboardVisible) {
+        if (nextDelay && appForeground && dashboardVisible && (!isMacDesktop || get().status?.state === 'RUNNING')) {
           egressRetryTimer = window.setTimeout(() => {
             egressRetryTimer = null
             if (egressProbeSeq !== seq || !appForeground || !dashboardVisible) return

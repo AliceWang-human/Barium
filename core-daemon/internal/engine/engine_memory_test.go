@@ -2,6 +2,8 @@ package engine
 
 import (
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -78,6 +80,42 @@ func TestTrackerRoutedFlowDeferredAttach(t *testing.T) {
 	fl.CloseFlow(0)
 	if tr.Count() != 0 {
 		t.Fatalf("closed flow must be removed, got %d", tr.Count())
+	}
+}
+
+func TestMacTrackerShutdownRejectsLateSessions(t *testing.T) {
+	tr := NewTrafficTracker()
+	pair := func() net.Conn {
+		client, server := net.Pipe()
+		t.Cleanup(func() { client.Close(); server.Close() })
+		tr.RoutedConnection(t.Context(), server, adapter.InboundContext{Network: "tcp"}, nil, nil)
+		return client
+	}
+	assertClosed := func(c net.Conn) {
+		t.Helper()
+		_ = c.SetReadDeadline(time.Now().Add(time.Second))
+		if _, err := c.Read(make([]byte, 1)); err != io.EOF {
+			t.Fatalf("expected closed connection, got %v", err)
+		}
+	}
+	one := pair()
+	tr.CloseAll()
+	assertClosed(one)
+	two := pair()
+	flow := tr.RoutedFlow(t.Context(), adapter.InboundContext{Network: "udp"}, nil, nil)
+	if tr.Count() != 1 {
+		t.Fatal("normal close-all blocked the next connection")
+	}
+	eng := New(t.TempDir(), t.TempDir())
+	eng.tracker = tr
+	if err := eng.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	assertClosed(two)
+	assertClosed(pair())
+	flow.AttachFlow(nil)
+	if tr.Count() != 0 || !flow.(*trackedFlow).closed {
+		t.Fatal("an old tracker accepted traffic after engine shutdown")
 	}
 }
 

@@ -503,6 +503,22 @@ test('Mac renderer lets users retry an unconfirmed mode after both RPCs fail', a
   assert.deepEqual(calls, ['settings/update', 'state/get', 'settings/update'])
 })
 
+test('Stop supersedes an outbound switch and rejects a delayed RUNNING response', async () => {
+  const { store, calls, rpc, snapshot } = appStore()
+  let complete
+  rpc.reply = method => method === 'settings/update'
+    ? new Promise(resolve => { complete = resolve })
+    : { ...snapshot, snapshotRevision: 2, status: { state: 'STOPPED' } }
+  const action = store.getState().updateSettings({outboundMode: 'GLOBAL'}, true)
+  assert.equal(store.getState().settings.outboundMode, 'RULE')
+  assert.equal((await store.getState().updateSettings({outboundMode: 'DIRECT'}, true)).ok, false)
+  await store.getState().toggleCore()
+  complete({ ...snapshot, snapshotRevision: 3 })
+  assert.equal((await action).error, 'cancelled')
+  assert.deepEqual(calls, ['settings/update', 'core/stop'])
+  assert.equal(store.getState().status.state, 'STOPPED')
+})
+
 test('Mac renderer coalesces Stop, refreshes on restore failure and permits an explicit retry', async () => {
   const { store, calls, snapshot, rpc } = appStore()
   const { toggleCore } = store.getState()
@@ -764,6 +780,31 @@ test('Mac tray re-reads a rejected Stop and keeps the listener available for a r
   await toggle()
   assert.equal(calls.at(-1), 'core/stop')
   assert.equal(find('Start Proxy').enabled, true)
+})
+
+test('Mac tray labels the next intake and allows only the full stop retry after a deferred disconnect', async () => {
+  const f = nativeTray('en', undefined, 'darwin', release)
+  const sync = (revision, tunEnabled, deferred = false) => {
+    const state = deferred ? 'RUNNING' : 'STOPPED'
+    f.refresh('EN', state, 17891, 17891, revision, 1, {
+      settings: { language: 'EN', mixedPort: 17891, tunEnabled, systemProxyEnabled: !tunEnabled },
+      status: { state, mixedPort: 17891, macStopDeferred: deferred, proxyRecoveryPending: deferred,
+        macNetwork: { edition: 'release', tun: true, systemProxy: true } }
+    })
+  }
+  sync(1, true)
+  assert.equal(f.find('TUN Mode (On next connection)').checked, true)
+  sync(2, false)
+  const stale = f.find('System Proxy (On next connection)')
+  assert.equal(stale.checked, true)
+  sync(3, false, true)
+  await flush()
+  stale.click()
+  assert.equal(f.find('System Proxy (Recovery pending)').enabled, false)
+  assert.equal(f.find('Retry turning off System Proxy'), undefined)
+  f.find('Retry stop').click()
+  await flush()
+  assert.deepEqual(f.calls, ['core/stop'])
 })
 
 test('Mac tray keeps a stop retry bound to the same core when its snapshot is stale', async () => {

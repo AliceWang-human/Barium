@@ -1,6 +1,8 @@
 package rpc
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"testing"
@@ -8,6 +10,31 @@ import (
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
 )
+
+func TestMacStopCancelsMeasurementsInWireOrder(t *testing.T) {
+	s, _ := continuityServer(t)
+	active, cancel := context.WithTimeout(s.macProbeContext(), time.Minute)
+	defer cancel()
+	// An empty batch has no destinations and never creates a test engine.
+	req := Request{Method: "urltest/batch", Params: json.RawMessage(`{"profileIds":[]}`)}
+	queued := s.streamDispatch(req)
+	stop := s.streamDispatch(Request{Method: "core/stop"})
+	if !errors.Is(active.Err(), context.Canceled) {
+		t.Fatal("in-flight probe was not cancelled when Stop arrived")
+	}
+	during := s.streamDispatch(req)
+	if _, err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	for _, call := range []func() (any, error){queued, during} {
+		if _, err := call(); !errors.Is(err, errMacProbeCancelled) {
+			t.Fatalf("delayed probe started after Stop: %v", err)
+		}
+	}
+	if _, err := s.streamDispatch(req)(); err != nil || s.macProbeContext().Err() != nil {
+		t.Fatalf("a new user-requested probe could not run: %v", err)
+	}
+}
 
 // Schedule in wire order and deliberately run workers out of order.
 func TestMacStopWinsDelayedStart(t *testing.T) {
@@ -30,6 +57,81 @@ func TestMacStopWinsDelayedStart(t *testing.T) {
 	}
 	if _, err := s.streamDispatch(Request{Method: "core/start"})(); err != nil || !s.engine.IsRunning() {
 		t.Fatalf("fresh start was blocked: %v", err)
+	}
+}
+
+func TestMacStopRetryFromProxyCard(t *testing.T) {
+	if !model.IsMacRelease() {
+		return
+	}
+	s, d := continuityServer(t)
+	runContinuity(t, s, "DIRECT")
+	check, c := persistentTunnelConn(t, s)
+	addr := localAddress(s.store.Settings().MixedPort)
+	d.deny = true
+	if _, err := s.dispatch("core/stop", nil); err == nil {
+		t.Fatal("unexpected success while the proxy still needs its listener")
+	}
+	event := s.lastStatus.Load()
+	if event == nil || !event.MacStopDeferred || !event.ProxyRecoveryPending || event.State != model.StateRunning {
+		t.Fatalf("first failure event lost stop intent: %+v", event)
+	}
+	off := json.RawMessage(`{"settings":{"systemProxyEnabled":false},"fields":["systemProxyEnabled"]}`)
+	if _, err := s.dispatch("settings/update", off); err == nil || !s.store.Settings().SystemProxyEnabled {
+		t.Fatal("rejected retry overwrote the next connection mode")
+	}
+	check()
+	late := s.streamDispatch(Request{Method: "core/start"})
+	d.deny = false
+	if _, err := s.dispatch("settings/update", off); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := late(); !errors.Is(err, errMacStartCancelled) {
+		t.Fatalf("stale start survived recovery: %v", err)
+	}
+	st := s.currentStatus()
+	if st.State != model.StateStopped || st.MacStopDeferred || st.ProxyRecoveryPending || st.SystemProxyActive ||
+		st.TunActive || st.ConnectedSinceMs != 0 || st.ActiveProfileName != "" || st.LastError != "" ||
+		d.active || s.engine.IsRunning() || s.macStops.Load() != 0 || !s.store.Settings().SystemProxyEnabled {
+		t.Fatalf("incomplete stop or preference loss: %+v", st)
+	}
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if n, err := c.Read(make([]byte, 1)); n != 0 || err == nil || isTimeout(err) {
+		t.Fatalf("established tunnel survived stop: %d, %v", n, err)
+	}
+	if probe, err := net.DialTimeout("tcp4", addr, 300*time.Millisecond); err == nil {
+		probe.Close()
+		t.Fatal("listener survived stop")
+	}
+	if err := s.startCore(); err != nil || !d.active {
+		t.Fatalf("explicit restart did not restore the selected mode: %v", err)
+	}
+}
+
+func isTimeout(err error) bool {
+	var networkErr net.Error
+	return errors.As(err, &networkErr) && networkErr.Timeout()
+}
+
+func TestMacStopProxyOffRetryKeepsLocalSession(t *testing.T) {
+	if !model.IsMacRelease() {
+		return
+	}
+	s, d := continuityServer(t)
+	runContinuity(t, s, "DIRECT")
+	check := persistentTunnel(t, s)
+	off := json.RawMessage(`{"settings":{"systemProxyEnabled":false},"fields":["systemProxyEnabled"]}`)
+	d.deny = true
+	if _, err := s.dispatch("settings/update", off); err == nil || s.currentStatus().MacStopDeferred {
+		t.Fatal("mode-only restore became a full stop")
+	}
+	d.deny = false
+	if _, err := s.dispatch("settings/update", off); err != nil {
+		t.Fatal(err)
+	}
+	check()
+	if d.active || s.store.Settings().SystemProxyEnabled || !s.engine.IsRunning() || s.currentStatus().ProxyRecoveryPending {
+		t.Fatal("proxy-only retry did not leave a working local listener")
 	}
 }
 

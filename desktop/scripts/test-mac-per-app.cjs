@@ -393,6 +393,26 @@ test('chain save keeps the entered hops on failure and rejects repeated save and
   assert.equal(closed, 1)
 })
 
+test('a Mac stop never schedules a direct exit check, even after a forced refresh on wake', async () => {
+  for (const edition of ['release', 'lab']) {
+    const { api, get, snapshot } = await storeFixture(edition)
+    const calls = []
+    api.rpc = async method => {
+      calls.push(method)
+      if (method === 'core/stop') return { ...snapshot, status: { state: 'STOPPED' }, snapshotRevision: 2 }
+      return { ip: '192.0.2.3', isDirect: true }
+    }
+    await get().toggleCore()
+    await get().inspectEgressIp({ force: true })
+    await get().inspectEgressIp()
+    assert.deepEqual(calls, ['core/stop'])
+    assert.equal(get().egressIp, null)
+    await get().inspectEgressIp({ force: true, manual: true })
+    assert.deepEqual(calls, ['core/stop', 'egress/inspect'])
+    assert.equal(get().egressIp.ip, '192.0.2.3')
+  }
+})
+
 test('losing transport invalidates live totals, delayed egress and connection replies in both Mac editions', async () => {
   for (const edition of ['release', 'lab']) {
     const { get, api, store, snapshot } = await storeFixture(edition)

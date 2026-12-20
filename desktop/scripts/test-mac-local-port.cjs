@@ -44,6 +44,25 @@ function renderer(state, window, extra = {}, globals = {}) {
   return load
 }
 
+for (const macEdition of ['release', 'lab']) {
+  test('Mac ' + macEdition + ' starts in Classic and preserves explicit dashboard choices', () => {
+    const saved = new Map()
+    const localStorage = { getItem: key => saved.get(key), setItem: (key, value) => saved.set(key, value) }
+    const load = renderer({}, { hacbox: { macEdition, isMacLab: macEdition === 'lab' }, localStorage })
+    const { loadDesktopDashboardStyle, saveDesktopDashboardStyle } = load('@/components/DashboardStylesDesktop')
+    assert.equal(loadDesktopDashboardStyle(), 'CLASSIC')
+    assert.equal(saved.size, 0)
+    for (const style of ['LANDMARK', 'FOCUS', 'COMPACT', 'CLASSIC']) {
+      saveDesktopDashboardStyle(style)
+      assert.equal(loadDesktopDashboardStyle(), style)
+    }
+    localStorage.getItem = () => 'unknown'
+    assert.equal(loadDesktopDashboardStyle(), 'CLASSIC')
+    localStorage.getItem = () => { throw new Error('storage unavailable') }
+    assert.equal(loadDesktopDashboardStyle(), 'CLASSIC')
+  })
+}
+
 for (const mac of [true, false]) {
   test((mac ? 'Mac' : 'Windows') + ' renders the correct controls in four dashboard layouts and Settings', () => {
     let style
@@ -537,6 +556,43 @@ test('Mac release pending recovery blocks both modes but lets users turn off an 
   f.state.settings.systemProxyEnabled = false
   assert.doesNotMatch(f.render(), /System proxy settings have not been restored|Recovery pending/)
   assert.equal(f.tile('sys_proxy').badge, undefined)
+})
+
+test('a deferred full disconnect retries Stop on the proxy card and never edits the next mode', async () => {
+  const f = releaseDashboard()
+  const retries = []
+  f.state.toggleCore = rendered => retries.push(rendered)
+  f.state.settings.systemProxyEnabled = true
+  Object.assign(f.state.status, { proxyRecoveryPending: true, macStopDeferred: true })
+  f.render()
+  const action = f.tile('sys_proxy').action
+  assert.equal(action.children, 'Retry stop')
+  assert.equal(f.tile('tun').disabled, true)
+  action.onClick()
+  await flush()
+  assert.equal(retries.length, 1)
+  assert.equal(retries[0].status, f.state.status)
+  assert.deepEqual(f.writes, [])
+  assert.equal(f.state.settings.systemProxyEnabled, true)
+})
+
+test('stopped Mac previews the selected intake independently of the outbound mode in every layout', () => {
+  const { state } = releaseDashboard()
+  state.status.state = 'STOPPED'
+  let style
+  const load = renderer(state, { hacbox: { macEdition: 'release', isMacLab: false },
+    innerWidth: 1120, localStorage: { getItem: () => style } })
+  const Dashboard = load('@/pages/DashboardPage').DashboardPage
+  for (style of ['CLASSIC', 'LANDMARK', 'FOCUS', 'COMPACT']) {
+    for (const outboundMode of ['DIRECT', 'GLOBAL', 'RULE']) {
+      for (const intake of ['System Proxy', 'TUN', 'Local port only']) {
+        Object.assign(state.settings, { outboundMode, systemProxyEnabled: intake === 'System Proxy', tunEnabled: intake === 'TUN' })
+        const html = renderToStaticMarkup(React.createElement(Dashboard))
+        assert.ok(html.includes('Next connection · ' + intake), style + ' ' + outboundMode + ' ' + intake)
+        assert.doesNotMatch(html, /System Proxy active|TUN active|Detection failed/)
+      }
+    }
+  }
 })
 
 test('Mac release never infers TUN activity from the requested mode and can disable it without permission', async () => {

@@ -266,7 +266,7 @@ export const ToolsPage: React.FC = () => {
               valueText:
                 updateState?.hasUpdate && updateState.release
                   ? `NEW ${updateState.release.latestTag}`
-                  : `v${meta?.appVersion || (isMacDesktop ? '1.0.0' : '0.2.4')}`,
+                  : `v${meta?.appVersion || (isMacDesktop ? '1.0.1' : '0.2.4')}`,
               selected: isSplit && toolsDetail === 'updates' && updateTab === 'app',
               onClick: () => openUpdateCenter('app', isSplit)
             },

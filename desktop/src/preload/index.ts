@@ -4,6 +4,12 @@ import type { MacBackupBridge } from '../shared/mac-backup'
 import type { DesktopMeta, DesktopUpdateState, OutboundMode } from '../shared/types'
 import type { TrayMenuState } from '../shared/tray-state'
 
+if (process.platform === 'darwin') {
+  ipcRenderer.on('hacbox:window:fullScreen', (_event, fullScreen: boolean) => {
+    document.documentElement?.toggleAttribute('data-mac-fullscreen', fullScreen === true)
+  })
+}
+
 // All Prism dialogs are portals attached directly to body. Inspect only their
 // presence, including nested previews and editor summaries without a text field.
 // Keep this private to preload: neither form values nor selectors cross IPC.

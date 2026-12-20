@@ -162,7 +162,7 @@ export function macPowerState(status: CoreStatus | null, action: MacNetworkActio
 // that macOS is routing requests through it.
 export function macProxyWarning(status: CoreStatus | null, settings: AppSettings | null) {
   if (macEdition !== 'release' || !status || status.macNetwork?.edition !== 'release') return null
-  const recovery = Boolean(status.proxyRecoveryPending)
+  const recovery = Boolean(status.proxyRecoveryPending || status.macStopDeferred)
   const running = status.state === 'RUNNING'
   // A failed live enable rolls back the saved preference.
   const failed = status.lastError?.includes('mac_proxy_conflict') || status.lastError?.includes('mac_proxy_apply_failed')
@@ -190,7 +190,7 @@ export function macServiceRecovering(privilege: PrivilegeStatus | null) {
 
 export function canRevokeMacService(status: CoreStatus | null, privilege: PrivilegeStatus | null, action: MacNetworkAction) {
   return macEdition === 'release' && status?.macNetwork?.edition === 'release' &&
-    status.state === 'STOPPED' && !status.proxyRecoveryPending && !status.systemProxyActive &&
+    status.state === 'STOPPED' && !status.proxyRecoveryPending && !status.macStopDeferred && !status.systemProxyActive &&
     !status.systemProxyWaiting && !status.tunActive && !action && macModeReady(privilege, 'tun')
 }
 
@@ -237,7 +237,8 @@ export function modeRequest(state: AccessState, mode: MacMode) {
     mode,
     macCommandId: state.macCommandId,
     ready: macModeReady(privilege, mode),
-    recovery: Boolean(status.proxyRecoveryPending),
+    recovery: Boolean(status.proxyRecoveryPending || status.macStopDeferred),
+    stopping: Boolean(status.macStopDeferred),
     running: status.state === 'RUNNING',
     port: settings.mixedPort,
     profile: settings.selectedProfileId,

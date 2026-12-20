@@ -530,7 +530,11 @@ const MacOnboarding: React.FC = () => {
   const copy = macEdition === 'release' ? {
     ...basic,
     label: t('本地代理', '本機代理', 'Local proxy'),
-    guide: t('选择节点并连接。需要单独配置的应用可使用上方的 HTTP 或 SOCKS5 地址。',
+    guide: release && capabilities?.systemProxy ? t(
+      '首次使用默认选择系统代理，点击连接后生效。如果已有代理在运行，请先在仪表盘关闭两个接入开关，只用本地端口。',
+      '首次使用預設選擇系統代理，按下連線後生效。如果已有代理執行中，請先在儀表板關閉兩個接入開關，只用本機連接埠。',
+      'New profiles use System Proxy when you press Connect. If another proxy is running, turn off both switches first to use just the local port.')
+    : t('选择节点并连接。需要单独配置的应用可使用上方的 HTTP 或 SOCKS5 地址。',
       '選擇節點並連線。需要單獨設定的應用程式可使用上方的 HTTP 或 SOCKS5 位址。',
       'Choose a node and connect. For apps with their own proxy settings, use the HTTP or SOCKS5 address above.'),
     note: modes && t(`如需${modes}，请先在设置中安装系统权限服务，再回到首页选择模式。`,

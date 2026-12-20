@@ -1,43 +1,69 @@
 <div align="center">
-  <img src="desktop/src/renderer/src/assets/barium.png" width="96" alt="Barium">
   <h1>Barium</h1>
-  <p>为 macOS 设计的网络代理客户端</p>
-  <p><a href="https://github.com/AliceWang-human/Barium/releases/latest"><strong>下载最新稳定版</strong></a> · <a href="https://github.com/AliceWang-human/Barium/releases/tag/v1.0.0">首个版本 v1.0.0</a> · <a href="desktop/README.md">从源码构建</a> · <a href="COPYRIGHT.md">版权声明</a></p>
+  <p><strong>支持按应用分流的开源 macOS 代理客户端</strong></p>
+  <p>
+    <a href="docs/index.md"><img src="docs/badges/website.svg" alt="Website · Barium" height="20"></a>
+    <a href="https://github.com/AliceWang-human/Barium/releases/latest"><img src="https://img.shields.io/github/v/release/AliceWang-human/Barium?style=flat-square&amp;color=1475DC&amp;label=release" alt="最新稳定版" height="20"></a>
+    <a href="docs/guide.md"><img src="docs/badges/platform.svg" alt="Platform · macOS 13+" height="20"></a>
+    <a href="https://github.com/SagerNet/sing-box"><img src="docs/badges/core.svg" alt="Core · sing-box" height="20"></a>
+    <a href="LICENSE"><img src="docs/badges/license.svg" alt="License · GPL-3.0-or-later" height="20"></a>
+  </p>
+  <p>
+    <strong>简体中文</strong> &nbsp;|&nbsp; <a href="README.en.md">English</a> &nbsp;|&nbsp; <a href="docs/index.md">项目主页</a>
+  </p>
 </div>
 
-**Barium 是基于 [HacBox](https://github.com/hacrubin/HacBox) 的独立修改版。** 原作 © 2026 hacrubin，修改部分 © 2026 Barium contributors。项目独立维护，与上游无隶属或背书关系。
+## 项目介绍
 
-## 选择连接方式
+**Barium** 是 [HacBox v0.2.9.1](https://github.com/hacrubin/HacBox) 的独立 macOS 分支，使用 [sing-box](https://github.com/SagerNet/sing-box) 管理代理连接和路由。当前版本适用于搭载 Apple 芯片、运行 macOS 13 或更高版本的 Mac。
 
-| 方式 | 适用场景 |
+导入订阅后，你可以在菜单栏切换节点，在仪表盘查看出口 IP 和实时速率。用 TUN 分应用，可以让浏览器走代理、视频会议保持直连。只想给终端或 Git 用时，选择本地端口即可，无需改动系统代理设置。
+
+**[下载 Mac 版](https://github.com/AliceWang-human/Barium/releases/latest)** · [安装指南](docs/guide.md) · [版本记录](https://github.com/AliceWang-human/Barium/releases) · [源码构建](desktop/README.md)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/dashboard-dark.png">
+  <img src="docs/screenshots/dashboard-light.png" width="100%" alt="经典卡片仪表盘显示当前节点、出口 IP、出站模式与实时流量">
+</picture>
+
+## 在 Mac 上使用 Barium
+
+### 从菜单栏换节点
+
+主窗口收起后，仍能在菜单栏连接、断开、选择节点，或在「规则」「全局」「直连」之间切换。仪表盘提供经典卡片、地标全景、沉浸聚光和极简列表四种布局，浅色和深色外观都可用。
+
+### 决定哪些应用走代理
+
+| 使用场景 | 接入方式 |
 | --- | --- |
-| 仅本地端口 | 保留现有网络设置。只让明确配置了本地 HTTP 或 SOCKS5 代理的应用使用 Barium。 |
-| 系统代理 | 通过 macOS 系统代理设置转发支持该设置的应用流量。 |
-| TUN | 通过虚拟网络接口按规则处理流量，支持按应用配置路由。 |
+| 遵循 macOS 代理设置的应用 | 开启 **系统代理**。 |
+| 只代理或绕过指定应用 | 开启 **TUN 模式**，在「TUN 分应用」设置名单。 |
+| 只给终端、编辑器或包管理器使用 | 关闭两个开关后连接，使用本地 **HTTP / SOCKS5** 端口。 |
 
-连接按钮控制本地内核，系统代理和 TUN 各有开关。其他客户端正在管理网络时，请保留现有连接并关闭 Barium 的这两个开关。首次使用需要系统权限的功能时，macOS 可能要求授权。
+系统代理和 TUN 互斥。两个开关都关闭时，本地端口仍然可用。需要停止监听时，点击仪表盘的「断开」。
 
-## 安装与更新
+## 节点与订阅
 
-首版提供适用于 **Apple 芯片、macOS 13 或更高版本**的磁盘映像。请从本仓库的 [Releases](https://github.com/AliceWang-human/Barium/releases) 下载同一版本的 DMG 与 SHA256SUMS.txt，在下载目录运行以下命令核对文件。
+粘贴订阅链接、单个节点链接、Clash YAML 或 sing-box JSON 即可导入。每个订阅都能单独设置更新间隔。节点按订阅分组，可以批量测试延迟，再按结果排序。
 
-```sh
-shasum -a 256 -c SHA256SUMS.txt
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/proxies-dark.png">
+  <img src="docs/screenshots/proxies-light.png" width="100%" alt="按订阅分组的节点列表，展示节点协议、地址和延迟">
+</picture>
 
-校验通过后打开磁盘映像，将 Barium 拖到“应用程序”。首版使用本地临时签名，未经 Apple 公证。macOS 可能阻止打开，遇到来源警告时请先确认来源或自行构建，无需关闭系统安全保护。
+- **节点模式**　选一个节点作为代理出口。支持 VLESS、VMess、Shadowsocks、Trojan、Hysteria 2、TUIC、WireGuard 等协议。
+- **策略组模式**　将多个节点编成一组，按需手动选择、自动测速或故障转移。不同的路由规则可以指向不同的组。
 
-正式版默认自动检查本仓库的稳定版本。可在「工具 → 设置 → 自动检查更新」关闭，或在「工具 → Barium」手动检查。发现更新后可自行前往发布页下载，应用不会自动替换已安装版本。后续源码与安装包均在本仓库发布。
+## 连接排查与配置管理
 
-## 数据与使用说明
+- **活跃连接**　按代理或直连筛选，查看目标地址、命中规则和流量。发现异常时可以单独断开一条连接。识别到进程路径后，还能将它加入 TUN 分应用名单。
+- **开发工具**　分别管理 Git、npm / pnpm、pip 和 Cargo 的代理配置。检测到配置被其他程序修改后，Barium 会停止写入，保留你的改动。
+- **备份与同步**　导出加密备份，恢复前可预览内容。也可以通过自己的 WebDAV 服务同步订阅、节点和分流规则。
 
-- 本软件不提供节点、订阅或网络接入服务。请自行确认服务商和配置来源可信，并遵守所在地法律及网络使用规定。
-- 节点与订阅可能包含访问凭据，请勿公开配置、备份或完整日志。启用云同步时，请确认目标存储由你控制。
-- 更新检查向 GitHub 请求公开版本信息，不附带节点、订阅或本地配置。出口地址查询、订阅刷新和连通性测试会访问对应服务。
-- 首次启动时会显示免责声明，在设置中可以再次查看。系统代理和 TUN 可能影响其他应用的网络连接。
+Barium 不提供节点或订阅。截图中的节点、地址和流量均为演示数据。
 
-## 版权与许可
+## 开源与许可
 
-本项目采用 [GNU GPL 第 3 版或后续版本](LICENSE)。原始 [NOTICE](NOTICE) 及[修改声明](COPYRIGHT.md)随源码与安装包一并提供。各组件的版权和许可见[第三方声明](THIRD_PARTY_NOTICES.txt)。
+原作 © 2026 hacrubin · Barium 修改部分 © 2026 Barium contributors
 
-软件按现状提供。在法律允许的范围内，作者和贡献者不保证服务连续可用，也不对使用所致损失承担责任。本声明不影响适用法律及软件许可赋予你的权利。
+[GPL-3.0-or-later](LICENSE) · [版权与修改声明](COPYRIGHT.md) · [原始声明](NOTICE) · [第三方许可](THIRD_PARTY_NOTICES.txt)

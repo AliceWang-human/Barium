@@ -507,6 +507,8 @@ export function desktopNetwork(macEdition: string | undefined, core?: CoreStatus
 export interface CoreStatus {
   macNetwork?: { edition: string; systemProxy: boolean; tun: boolean; perApp?: boolean }
   proxyRecoveryPending?: boolean
+  /** The user requested a full stop. Recovery must finish that same stop. */
+  macStopDeferred?: boolean
   state: CoreState
   statusRevision?: number
   serverInstanceId?: string

@@ -7,13 +7,15 @@
 
 Barium 基于 [HacBox v0.2.9.1](https://github.com/hacrubin/HacBox) 独立开发。相较于上游，本版修改了 macOS 界面和图标、连接与退出流程、代理冲突检测、特权网络辅助服务、分应用路由、数据存储与备份、更新检查和构建流程。本仓库的首次提交及随附源代码包含上述修改。修改日期为 2026 年 12 月 20 日。
 
+v1.0.1 于 2026 年 12 月 20 日调整了 macOS 默认接入方式、断开与模式切换流程、仪表盘和侧栏。
+
 Barium 与上游项目独立维护。提及上游名称仅用于标明来源，不表示原作者或其他项目对本软件的支持、认可或担保。
 
 ## 许可与再分发
 
 本项目按 GNU GPL 第 3 版或任何后续版本分发。请一并阅读 [LICENSE](LICENSE) 与原始 [NOTICE](NOTICE)。再分发时请保留版权、许可和法律声明，明确标明修改及日期，并遵守提供对应源代码的要求。上游商标、名称和图标的权利未随软件许可转让。
 
-本版[对应源代码及构建脚本](https://github.com/AliceWang-human/Barium/tree/v1.0.0)公开提供。第三方组件的权利归各自权利人所有，适用各自许可。依赖许可见 THIRD_PARTY_NOTICES.txt。安装包中的法律文件位于 Barium.app/Contents/Resources 及其 licenses 子目录。
+首版 v1.0.0 的[对应源代码及构建脚本](https://github.com/AliceWang-human/Barium/tree/v1.0.0)公开提供。第三方组件的权利归各自权利人所有，适用各自许可。依赖许可见 THIRD_PARTY_NOTICES.txt。安装包中的法律文件位于 Barium.app/Contents/Resources 及其 licenses 子目录。
 
 - [sing-box](https://github.com/SagerNet/sing-box) 及 [sing-box-dashboard](https://github.com/SagerNet/sing-box-dashboard) 由各自的上游项目维护。面板使用固定版本，详见 scripts/fetch_singbox_dashboard.mjs 和 licenses/sing-box-dashboard.txt。
 - Electron 与 Chromium 随附的第三方许可见安装包内的 LICENSE.electron.txt 和 LICENSES.chromium.html。面板字体声明位于 sb-dashboard/licenses 目录。

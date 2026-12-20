@@ -61,6 +61,7 @@ export const DashboardPage: React.FC = () => {
   const egressTargetGroupTag = useAppStore((s) => s.egressTargetGroupTag)
   const egressIp = useAppStore((s) => s.egressIp)
   const egressLoading = useAppStore((s) => s.egressLoading)
+  const egressError = useAppStore((s) => s.egressError)
   const lastDirectCountryCode = useAppStore((s) => s.lastDirectCountryCode)
   const testingIds = useAppStore((s) => s.testingProfileIds)
 
@@ -116,6 +117,9 @@ export const DashboardPage: React.FC = () => {
   const isStopping = status?.state === 'STOPPING'
   const isTransitioning = status?.state === 'STARTING' || isStopping || Boolean(networkAction)
   const t = macText(settings?.language)
+  const egressPlaceholder = isMacDesktop && !egressError && status?.state === 'STOPPED'
+    ? t('点击检测出口 IP', '按一下檢測出口 IP', 'Check exit IP') : strings.egressTapToRetry
+  const refreshEgress = () => void inspectEgressIp({ force: true, manual: true })
   const warning = macProxyWarning(status, settings)
   const recovery = Boolean(warning?.recovery)
   const power = macPowerState(status, networkAction)
@@ -184,6 +188,7 @@ export const DashboardPage: React.FC = () => {
       : t('本地核心运行中', '本機核心執行中', 'Local core running')
     : null
   const statusText = networkAction === 'stop' || isStopping ? strings.statusDisconnecting
+    : networkAction === 'mode' && isRunning ? t('正在切换', '正在切換', 'Switching')
     : networkAction === 'start' || status?.state === 'STARTING' ? strings.statusConnecting
     : warning ? warning.label
     : releaseStatus ? releaseStatus
@@ -258,7 +263,12 @@ export const DashboardPage: React.FC = () => {
     applying.current = true
     setSwitching(true)
     try {
-      await updateSettings(patch, request.running && (mode === 'tun' || request.tun))
+      const restart = request.running && (mode === 'tun' || request.tun)
+      if (restart && stats.activeConnections > 0) {
+        toast(t('切换 TUN 需要重连，已有连接可能中断。', '切換 TUN 需要重新連線，現有連線可能中斷。',
+          'Switching TUN requires a restart. Active connections may close.'), 'info')
+      }
+      await updateSettings(patch, restart)
     } finally {
       applying.current = false
       setSwitching(false)
@@ -396,7 +406,10 @@ export const DashboardPage: React.FC = () => {
     ? Number.isInteger(status.mixedPort) && status.mixedPort >= 1024 && status.mixedPort <= 65535
       ? `:${status.mixedPort}` : '--'
     : `:${settings?.mixedPort || defaultMixedPort}`
-  const intakeSummary = warning ? warning.label
+  const nextIntake = proxyEnabled ? strings.systemProxy : tunEnabled ? 'TUN' : t('仅本地端口', '僅本機連接埠', 'Local port only')
+  const preview = macEdition === 'release' && status?.state === 'STOPPED' && !warning
+    ? t('下次连接 · ', '下次連線 · ', 'Next connection · ') + nextIntake : ''
+  const intakeSummary = warning ? warning.label : preview ? preview
     : (caps.systemProxy || caps.tun || caps.winBridge) && activeIntakeLabels.length > 0
       ? activeIntakeLabels.join(' + ')
       : t('仅本地', '僅本機', 'Local') + ' ' + localPortText
@@ -430,8 +443,10 @@ export const DashboardPage: React.FC = () => {
       ...proxyTile,
       checked: proxyEnabled && !warning,
       action: warning && proxyEnabled ? (
-        <PrismPillButton size="sm" disabled={modeBlocked} onClick={() => void handleToggleSysProxy(false)}>
-          {recovery ? t('重试关闭', '重試關閉', 'Retry turning off') : t('关闭', '關閉', 'Turn off')}
+        <PrismPillButton size="sm" disabled={modeBlocked}
+          onClick={status?.macStopDeferred ? toggle : () => void handleToggleSysProxy(false)}>
+          {status?.macStopDeferred ? warning.retry
+            : recovery ? t('重试关闭', '重試關閉', 'Retry turning off') : t('关闭', '關閉', 'Turn off')}
         </PrismPillButton>
       ) : undefined,
       disabled: modeBlocked || (recovery && !proxyEnabled),
@@ -479,7 +494,7 @@ export const DashboardPage: React.FC = () => {
       active: tunActive,
       armed: !isRunning && tunEnabled,
       checked: tunEnabled,
-      disabled: modeBlocked || (recovery && !tunEnabled),
+      disabled: modeBlocked || !!status?.macStopDeferred || (recovery && !tunEnabled),
       statusTone: tunNotice && isRunning && tunEnabled ? 'warning' : undefined,
       badge: isMacDesktop ? tunNotice || (tunActive ? tunPerAppBadge : undefined)
         : needsAuth ? strings.tunNeedAuthTag
@@ -516,7 +531,9 @@ export const DashboardPage: React.FC = () => {
     statusText,
     proxyWarning: warning,
     elapsedMs,
-    intakeSummary,
+    intakeSummary: !isMacDesktop && isDirectMode ? strings.modeDirect : intakeSummary,
+    preview,
+    egressPlaceholder,
     localPortText,
     intakeItems,
     localPortPanel,
@@ -555,7 +572,7 @@ export const DashboardPage: React.FC = () => {
     },
     onToggleIpReveal: () => setIpRevealed((v) => !v),
     onToggleDetailsExpanded: () => setDetailsExpanded((v) => !v),
-    onRefreshEgressIp: () => void inspectEgressIp({ force: true }),
+    onRefreshEgressIp: refreshEgress,
     onCopyIp: (ip: string) => {
       void window.hacbox.writeClipboard(ip).then(() => toast(strings.copied, 'success'))
     },
@@ -658,7 +675,9 @@ export const DashboardPage: React.FC = () => {
                   <h2 className="text-[19px] font-semibold tracking-tight">{statusText}</h2>
                 </div>
                 <div className="mt-1.5 pl-6 flex items-center gap-2 min-w-0">
-                  {isDirectMode ? (
+                  {macEdition === 'release' ? (
+                    <TinyTagPill text={warning ? warning.label : preview || (isRunning ? modeLabel : nextIntake)} />
+                  ) : isDirectMode ? (
                     <TinyTagPill text={modeLabel} />
                   ) : isRunning ? (
                     <TinyTagPill text={intakeSummary} />
@@ -700,7 +719,7 @@ export const DashboardPage: React.FC = () => {
                           type="button"
                           onClick={() => {
                             if (egressIp) setIpRevealed((v) => !v)
-                            else void inspectEgressIp({ force: true })
+                            else refreshEgress()
                           }}
                           className="text-left cursor-pointer hover:opacity-80 transition-opacity truncate max-w-full"
                         >
@@ -714,7 +733,7 @@ export const DashboardPage: React.FC = () => {
                                 : maskIp(egressIp.ip)
                               : egressLoading
                                 ? strings.egressDetecting
-                                : strings.egressTapToRetry}
+                                : egressPlaceholder}
                           </span>
                         </button>
                       </PrismTooltip>
@@ -741,7 +760,7 @@ export const DashboardPage: React.FC = () => {
                     type="button"
                     disabled={egressLoading}
                     aria-label={strings.refresh}
-                    onClick={() => void inspectEgressIp({ force: true })}
+                    onClick={refreshEgress}
                     className="h-7 w-7 rounded-full flex items-center justify-center shrink-0 hb-interactive hover:opacity-85 active:scale-90 cursor-pointer"
                     style={{ backgroundColor: 'var(--hb-block)' }}
                   >
