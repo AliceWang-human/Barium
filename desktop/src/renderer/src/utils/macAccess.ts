@@ -1,4 +1,4 @@
-import { desktopNetwork, macNetworkAuthorized, type AppSettings, type CoreStatus, type PrivilegeStatus } from '@shared/types'
+import { desktopNetwork, macNetworkAuthorized, type AppSettings, type CoreStatus, type DesktopUpdateState, type PrivilegeStatus } from '@shared/types'
 import { isMacDesktop, macEdition } from '@/utils/identity'
 
 export function macText(language = 'ZH_CN') {
@@ -166,6 +166,31 @@ export function macNetworkError(message: string, language?: string): string {
 
 export type MacMode = 'systemProxy' | 'tun'
 export type MacNetworkAction = 'start' | 'stop' | 'mode' | null
+
+// Keep the startup prompt, update page and store in sync. The main process
+// checks the package and live connection again before it starts installation.
+export function macUpdateActions(state: DesktopUpdateState | null) {
+  const enabled = macEdition === 'release' && state?.macAutomatic !== undefined
+  const available = enabled && state.hasUpdate && !!state.release?.installerAsset
+  return {
+    download: available && (state.phase === 'IDLE' || (state.phase === 'FAILED' &&
+      state.error !== 'mac_update_unavailable' && state.error !== 'mac_update_no_asset')),
+    ready: available && state.phase === 'READY' && state.sha256Verified === true &&
+      !!state.targetVersion && state.targetVersion === state.release?.latestVersion,
+    cancel: enabled && (state.phase === 'DOWNLOADING' || state.phase === 'READY')
+  }
+}
+
+export function macUpdateIdle({ status, coreDisconnected, macNetworkAction, macServiceAction }: {
+  status: CoreStatus | null
+  coreDisconnected: boolean
+  macNetworkAction: MacNetworkAction
+  macServiceAction: string | null
+}) {
+  return !coreDisconnected && !macNetworkAction && !macServiceAction && status?.state === 'STOPPED' &&
+    !status.systemProxyActive && !status.systemProxyWaiting && !status.tunActive &&
+    !status.proxyRecoveryPending && !status.macStopDeferred
+}
 
 // A pending Start may still have a STOPPED snapshot. Its button must issue
 // Stop, never a second Start. A live mode change is also interruptible.

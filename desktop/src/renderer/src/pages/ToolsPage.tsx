@@ -1,4 +1,4 @@
-import { appName, isMacDesktop, macEdition } from '@/utils/identity'
+import { appName, isMacDesktop, macEdition, macFallbackVersion } from '@/utils/identity'
 import React from 'react'
 import { resolveStrings } from '@/i18n/strings'
 import { desktopNetwork, resolveWinBridgeRuntimeState } from '@shared/types'
@@ -266,7 +266,7 @@ export const ToolsPage: React.FC = () => {
               valueText:
                 updateState?.hasUpdate && updateState.release
                   ? `NEW ${updateState.release.latestTag}`
-                  : `v${meta?.appVersion || (isMacDesktop ? '1.0.2' : '0.2.4')}`,
+                  : `v${updateState?.currentVersion || meta?.appVersion || (isMacDesktop ? macFallbackVersion : '0.2.4')}`,
               selected: isSplit && toolsDetail === 'updates' && updateTab === 'app',
               onClick: () => openUpdateCenter('app', isSplit)
             },

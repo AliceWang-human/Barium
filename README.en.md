@@ -21,6 +21,8 @@ Import a subscription, switch nodes from the menu bar, and check your exit IP an
 
 **[Download](https://github.com/AliceWang-human/Barium/releases/latest)** · [Install](docs/guide.en.md) · [Releases](https://github.com/AliceWang-human/Barium/releases) · [Build from source](desktop/README.en.md)
 
+Starting with [v1.0.4](docs/releases/v1.0.4.md#english), open **Tools → Barium** to read release notes, download updates, and install them when you're ready. If you're on an earlier version, install this release manually once.
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/dashboard-en-dark.png">
   <img src="docs/screenshots/dashboard-en-light.png" width="100%" alt="Classic Cards dashboard with the active node, exit IP and live traffic chart">

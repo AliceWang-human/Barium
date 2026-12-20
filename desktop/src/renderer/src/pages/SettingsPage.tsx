@@ -5,7 +5,7 @@ import { MacNetworkService } from '@/components/MacNetworkService'
 import { MAC_COPYRIGHT, macNotice } from '@shared/mac-disclaimer'
 import { desktopNetwork } from '@shared/types'
 import { macText } from '@/utils/macAccess'
-import { appName, defaultMixedPort, isMacDesktop, macEdition } from '@/utils/identity'
+import { appName, defaultMixedPort, isMacDesktop, macEdition, macFallbackVersion } from '@/utils/identity'
 import React, { useEffect, useState } from 'react'
 import { resolveStrings } from '@/i18n/strings'
 import { PrismMasonryColumns, PrismPageShell } from '@/prism/PrismLayout'
@@ -377,7 +377,7 @@ export const SettingsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
             valueText={
               updateState?.hasUpdate && updateState.release
                 ? updateState.release.latestTag
-                : `v${meta?.appVersion || (isMacDesktop ? '1.0.2' : '0.2.4')}`
+                : `v${updateState?.currentVersion || meta?.appVersion || (isMacDesktop ? macFallbackVersion : '0.2.4')}`
             }
             onClick={() => openUpdateCenter('app')}
           />

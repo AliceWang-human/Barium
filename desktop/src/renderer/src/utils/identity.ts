@@ -9,6 +9,7 @@ export const isMacLab = isMacDesktop && build.edition === 'lab'
 export const macEdition = !isMacDesktop ? undefined
   : host.macEdition === build.edition && host.isMacLab === isMacLab ? build.edition
   : isMacLab ? 'lab' : 'unavailable'
+export const macFallbackVersion = '1.0.4'
 export const appName = isMacDesktop ? build.productName : 'HacBox'
 export const defaultMixedPort = isMacDesktop ? build.defaultMixedPort : 2080
 export const syncFolder = isMacDesktop ? build.syncFolder : 'HacBox'

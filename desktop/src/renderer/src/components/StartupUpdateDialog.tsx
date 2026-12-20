@@ -1,26 +1,9 @@
-import React, { useMemo } from 'react'
+import React from 'react'
+import { ReleaseNotesMarkdown } from '@/components/ReleaseNotesMarkdown'
 import { resolveStrings } from '@/i18n/strings'
 import { HacIcon } from '@/prism/HacIcon'
 import { PrismModalPortal, PrismPillButton } from '@/prism/PrismKit'
 import type { AppLanguage } from '@shared/types'
-
-function formatReleaseNotesPreview(raw: string, fallback: string): string {
-  const lines = (raw || '')
-    .replace(/\r\n/g, '\n')
-    .split('\n')
-    .map((line) =>
-      line
-        .trim()
-        .replace(/^#{1,6}\s+/, '')
-        .replace(/^[-*]\s+/, '• ')
-        .replace(/\*\*/g, '')
-        .replace(/`/g, '')
-        .trim()
-    )
-    .filter(Boolean)
-    .slice(0, 12)
-  return lines.length > 0 ? lines.join('\n') : fallback
-}
 
 export const StartupUpdateDialog: React.FC<{
   open: boolean
@@ -46,10 +29,6 @@ export const StartupUpdateDialog: React.FC<{
   onSkipVersion
 }) => {
   const strings = resolveStrings(language)
-  const notes = useMemo(
-    () => formatReleaseNotesPreview(releaseNotes, strings.updatePromptNoNotes),
-    [releaseNotes, strings.updatePromptNoNotes]
-  )
   const title = isReadyToInstall ? strings.updatePromptReadyTitle : strings.updatePromptTitle
 
   return (
@@ -92,10 +71,10 @@ export const StartupUpdateDialog: React.FC<{
         </div>
 
         <div
-          className="w-full mt-3.5 rounded-[16px] px-3.5 py-3 text-left max-h-[176px] overflow-y-auto whitespace-pre-line text-[12.5px] leading-relaxed"
+          className="w-full mt-3.5 rounded-[16px] px-3.5 py-3 text-left max-h-[176px] overflow-y-auto text-[12.5px] leading-relaxed"
           style={{ backgroundColor: 'var(--hb-block)', color: 'var(--hb-text-muted)' }}
         >
-          {notes}
+          {releaseNotes?.trim() ? <ReleaseNotesMarkdown text={releaseNotes} /> : strings.updatePromptNoNotes}
         </div>
 
         <div className="w-full mt-5 space-y-2.5">

@@ -32,7 +32,7 @@ For a single session, copy an HTTP or SOCKS5 address from the menu bar into the 
 
 ## Editions and data
 
-- **Barium** is the release app. It supports System Proxy, TUN, and local ports. It checks for stable releases by default. You decide when to download and install them.
+- **Barium** supports System Proxy, TUN, and local ports. It checks for stable releases by default. Open **Tools → Barium** to read the [release notes](releases/v1.0.4.md#english), download updates, and install them when you're ready.
 - **Barium Lab** is a separate development build. It has its own data directory, listens on a local port only, and ships without the privileged network helper. See the [build guide](../desktop/README.en.md).
 - **Moving to another Mac?** Export an encrypted backup or sync through your own WebDAV server. Keep configuration files, backups, and sync passwords private.
 

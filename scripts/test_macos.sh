@@ -49,6 +49,6 @@ cases='^Test(Mac.*|PerAppScopeInBothRuntimeBuilders|StoreSaveProfileAndRuleRollb
   for run in 1 2 3; do
     echo "=== desktop $run ==="
     npm --offline run typecheck
-    node --test --test-reporter=tap scripts/test-{barium-update,mac-disclaimer,mac-window-security,core-client,lightweight,lightweight-main,mac-lab,mac-backup,mac-local-port,mac-helper-ui,mac-sidebar,mac-per-app,mac-guide,mac-locales,mac-visibility,sysproxy,updater,local-tools}.cjs ../scripts/test_update_feed.mjs
+    node --test --test-reporter=tap scripts/test-{barium-update,mac-update-ui,release-notes,mac-disclaimer,mac-window-security,core-client,lightweight,lightweight-main,mac-lab,mac-backup,mac-local-port,mac-helper-ui,mac-sidebar,mac-per-app,mac-guide,mac-locales,mac-visibility,sysproxy,updater,local-tools}.cjs ../scripts/test_update_feed.mjs
   done
 )

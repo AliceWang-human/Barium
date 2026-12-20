@@ -62,7 +62,10 @@ function fixture(platform = 'darwin', isPackaged = true) {
   const mac = {
     getState: () => ({ hasUpdate: true, release: { htmlUrl: 'https://example.invalid/release' } }),
     check: opts => calls.push(opts.silent),
-    setAutomatic: enabled => calls.push(enabled)
+    setAutomatic: enabled => calls.push(enabled),
+    download: (...args) => calls.push(['download', ...args]),
+    cancel: (...args) => calls.push(['cancel', ...args]),
+    installAndRestart: async (...args) => calls.push(['installAndRestart', ...args])
   }
   const f = { event, frame, handlers, window, calls, electron: mocks.electron, load }
   load(ipc).registerIpcHandlers(core, () => f.window, {}, undefined, undefined, undefined, undefined, mac)
@@ -99,9 +102,11 @@ test('Packaged Mac allows hash routing and background activity only from its bun
   f.handlers.get('hacbox:update:setAutomatic')(f.event, false)
   f.handlers.get('hacbox:update:openRelease')(f.event, 'https://example.invalid/unused')
   assert.deepEqual(f.calls, ['state/get', true, false, 'https://example.invalid/release'])
-  for (const action of ['download', 'installAndRestart']) {
-    assert.throws(() => f.handlers.get('hacbox:update:' + action)(f.event), /disabled/)
+  for (const action of ['download', 'cancel', 'installAndRestart']) {
+    await f.handlers.get('hacbox:update:' + action)(f.event, '/tmp/fake.dmg', 'https://example.invalid/')
+    assert.deepEqual(f.calls.at(-1), [action])
   }
+  assert.throws(() => f.handlers.get('hacbox:update:pause')(f.event), /disabled/)
   for (const url of [dev, entry + '?other', entry + '.old', 'about:blank', '']) {
     f.frame.url = url
     assert.throws(() => read(f.event), /Untrusted desktop frame/)

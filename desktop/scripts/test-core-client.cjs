@@ -143,6 +143,53 @@ function fixture(platform = 'darwin', edition = 'lab', files = new Map()) {
   return { children, events, retries, client, tick, state, sockets, daemon, requests, methods }
 }
 
+const idleForUpdate = { state: 'STOPPED', macNetwork: { edition: 'release' }, tunActive: false, systemProxyActive: false }
+
+test('update checks never start an offline core, disconnect a busy proxy, or accept an uncertain state', async () => {
+  const { client, children, methods, state } = fixture('darwin', 'release')
+  await assert.rejects(client.assertMacUpdateIdle(), /mac_update_busy/)
+  assert.equal(children.length, 0)
+  await client.connect()
+  for (const change of [{ state: 'RUNNING' }, { state: 'STARTING' }, { systemProxyActive: true },
+    { tunActive: true }, { systemProxyWaiting: true }, { macStopDeferred: true }, { proxyRecoveryPending: true },
+    { macNetwork: undefined }, { systemProxyActive: undefined }]) {
+    state.observed = { ...idleForUpdate, ...change }
+    await assert.rejects(client.commitMacUpdate(() => assert.fail('replaced')), /mac_update_busy/)
+  }
+  assert.equal(methods().includes('core/stop'), false)
+  assert.equal(children[0].killed, undefined)
+})
+
+test('update waits for the original child and blocks concurrent starts through the commit', async () => {
+  const { client, children, state, methods } = fixture('darwin', 'release')
+  state.observed = idleForUpdate
+  await client.connect()
+  let installed = false
+  const done = client.commitMacUpdate(() => { installed = true })
+  await assert.rejects(client.call('core/start'), /mac_update_busy/)
+  await flush()
+  assert.equal(installed, false)
+  assert.equal(methods().at(-1), 'core/stop')
+  children[0].emit('exit', 0)
+  await done
+  assert.equal(installed, true)
+})
+
+test('an authenticated idle background core can exit for an update, a rejected exit leaves it usable', async () => {
+  const { client, state, daemon, sockets } = fixture('darwin', 'release')
+  state.observed = idleForUpdate
+  daemon()
+  await client.connect()
+  state.fail = 'core/exitBackground'
+  await assert.rejects(client.commitMacUpdate(() => assert.fail('replaced')), /mac_update_busy/)
+  assert.equal(sockets[0].destroyed, false)
+  state.fail = null
+  let replaced = false
+  await client.commitMacUpdate(() => { replaced = true })
+  assert.equal(replaced, true)
+  assert.equal(sockets[0].destroyed, true)
+})
+
 test('spawn failure rejects the initial ping without retrying a missing binary', async () => {
   const { children, events, retries, client } = fixture()
   const ping = client.spawnStdioCore()

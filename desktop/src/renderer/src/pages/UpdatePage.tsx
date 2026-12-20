@@ -1,5 +1,7 @@
-import { macText } from '@/utils/macAccess'
-import { appName, isMacDesktop, isMacLab, macEdition } from '@/utils/identity'
+import { macText, macUpdateActions, macUpdateIdle } from '@/utils/macAccess'
+import { ReleaseNotesMarkdown } from '@/components/ReleaseNotesMarkdown'
+import { appName, isMacDesktop, isMacLab, macEdition, macFallbackVersion } from '@/utils/identity'
+import type { AppLanguage } from '@shared/types'
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { resolveStrings } from '@/i18n/strings'
 import { HacIcon } from '@/prism/HacIcon'
@@ -663,79 +665,159 @@ const HacBoxArtWordmark: React.FC<{
 
 const GITHUB_RELEASES_URL = 'https://github.com/hacrubin/HacBox/releases'
 
-// Lightweight Markdown renderer aligned with Android MarkdownReleaseNotes.kt
-const ReleaseNotesMarkdown: React.FC<{ text: string }> = ({ text }) => {
-  const lines = useMemo(() => {
-    const raw = text.trim().split(/\r?\n/)
-    // Strip redundant leading generic heading (e.g. "## 更新内容") already titled by the card header
-    if (
-      raw.length > 0 &&
-      /^#{1,3}\s*(更新内容|更新说明|版本更新|更新日誌|更新日志|Release Notes|What['’]s New|What['’]s Changed|Changelog)\s*$/i.test(raw[0].trim())
-    ) {
-      let start = 1
-      while (start < raw.length && !raw[start].trim()) start++
-      return raw.slice(start)
-    }
-    return raw
-  }, [text])
+function macUpdateMessage(code: string, t: ReturnType<typeof macText>) {
+  switch (code) {
+    case 'mac_update_unavailable':
+      return t('暂时无法检查更新，请稍后重试。', '暫時無法檢查更新，請稍後重試。', 'Could not check for updates. Try again later.')
+    case 'mac_update_no_asset':
+      return t('尚无适用于这台 Mac 的可验证安装包，请稍后再检查。', '尚無適用於這台 Mac 的可驗證安裝檔，請稍後再檢查。',
+        'No verifiable installer is available for this Mac yet. Check again later.')
+    case 'mac_update_download_failed':
+      return t('下载失败，请检查网络和可用磁盘空间。', '下載失敗，請檢查網路和可用磁碟空間。',
+        'Download failed. Check your connection and free disk space.')
+    case 'mac_update_invalid':
+      return t('安装包未通过验证，请重新下载。', '安裝檔未通過驗證，請重新下載。', 'Verification failed. Download the update again.')
+    case 'mac_update_busy':
+      return t('请先断开 Barium，等网络设置恢复后再安装。', '請先中斷 Barium 連線，等網路設定復原後再安裝。',
+        'Disconnect Barium and wait for network settings to be restored before installing.')
+    case 'mac_update_location':
+      return t('请从 /Applications/Barium.app 打开，并确认你有写入权限。', '請從 /Applications/Barium.app 開啟，並確認你有寫入權限。',
+        'Open Barium from /Applications/Barium.app and make sure you have write access.')
+    case 'mac_update_cancelled':
+      return t('已取消安装，可稍后继续。', '已取消安裝，可稍後繼續。', 'Installation cancelled. You can install later.')
+    case 'mac_update_install_failed':
+      return t('未能安装更新，请重试。', '未能安裝更新，請重試。', 'Installation failed. Try again.')
+    default:
+      return t('更新失败，请重试。', '更新失敗，請重試。', 'Update failed. Try again.')
+  }
+}
 
-  const renderInline = (line: string) => {
-    const parts = line.split(/(`[^`]+`|\*\*[^*]+\*\*)/g)
-    return parts.map((seg, i) => {
-      if (seg.startsWith('`') && seg.endsWith('`') && seg.length > 2) {
-        return (
-          <code
-            key={i}
-            className="hb-mono px-1.5 py-0.5 rounded-md text-[11.5px] break-all"
-            style={{ backgroundColor: 'var(--hb-block)', color: 'var(--hb-primary)' }}
-          >
-            {seg.slice(1, -1)}
-          </code>
-        )
-      }
-      if (seg.startsWith('**') && seg.endsWith('**') && seg.length > 4) {
-        return (
-          <strong key={i} className="font-semibold" style={{ color: 'var(--hb-text)' }}>
-            {seg.slice(2, -2)}
-          </strong>
-        )
-      }
-      return <React.Fragment key={i}>{seg}</React.Fragment>
-    })
+function MacSoftwareUpdate({ currentVersion, language, onCheck }: {
+  currentVersion: string
+  language: AppLanguage
+  onCheck: () => void
+}) {
+  const state = useAppStore((s) => s.updateState)
+  const download = useAppStore((s) => s.downloadDesktopUpdate)
+  const cancel = useAppStore((s) => s.cancelDesktopUpdate)
+  const install = useAppStore((s) => s.installAndRestartDesktopUpdate)
+  const idle = useAppStore(macUpdateIdle)
+  const toast = useAppStore((s) => s.toast)
+  const t = macText(language)
+  const card = 'hb-update-glass-panel rounded-[20px] min-w-0 p-5 space-y-3.5'
+  if (macEdition !== 'release' || state?.macAutomatic === undefined) {
+    return (
+      <section className={card}>
+        <h2 className="text-[18px] font-semibold">{appName} v{currentVersion}</h2>
+        <p className="text-[13px] text-[var(--hb-text-muted)]">
+          {isMacLab ? t('隔离测试版仅使用本地端口，已停用软件更新。', '隔離測試版僅使用本機連接埠，已停用軟體更新。',
+            'This isolated build only uses local ports. Software updates are disabled.')
+            : t('此构建未配置更新来源。', '此版本未設定更新來源。', 'No update source is configured for this build.')}
+        </p>
+      </section>
+    )
+  }
+
+  const { phase, release, hasUpdate } = state
+  const { download: canDownload, ready, cancel: canCancel } = macUpdateActions(state)
+  const asset = release?.installerAsset
+  const total = state.totalBytes || asset?.size || 0
+  const percent = total > 0 ? Math.min(100, Math.floor(100 * state.downloadedBytes / total)) : undefined
+  const busy = phase === 'CHECKING' || phase === 'VERIFYING' || phase === 'INSTALLING'
+  const error = ready && !idle ? 'mac_update_busy' : state.error ||
+    (phase === 'IDLE' && hasUpdate && !asset ? 'mac_update_no_asset' :
+      phase === 'READY' && !ready ? 'mac_update_invalid' : null)
+  const title = () => {
+    switch (phase) {
+      case 'CHECKING': return t('正在检查更新…', '正在檢查更新…', 'Checking for updates…')
+      case 'DOWNLOADING': return t('正在下载更新', '正在下載更新', 'Downloading update')
+      case 'VERIFYING': return t('正在验证安装包…', '正在驗證安裝檔…', 'Verifying update…')
+      case 'INSTALLING': return t('正在安装并重启 Barium…', '正在安裝並重新啟動 Barium…', 'Installing and restarting Barium…')
+      case 'READY': return ready ? t('更新已验证', '更新已驗證', 'Update verified') : t('无法安装', '無法安裝', 'Cannot install')
+      case 'FAILED': return t('未完成更新', '未完成更新', 'Update incomplete')
+      default: return !release ? t('软件更新', '軟體更新', 'Software Update')
+        : hasUpdate ? t('发现新版本', '發現新版本', 'Update available') : t('已是最新版本', '已是最新版本', 'Up to date')
+    }
   }
 
   return (
-    <div
-      className="min-w-0 w-full space-y-2 text-[13px] leading-relaxed hb-select-text"
-      style={{ color: 'var(--hb-text-muted)' }}
-    >
-      {lines.map((raw, idx) => {
-        const line = raw.trim()
-        if (!line) return <div key={idx} className="h-1.5" />
-        if (line.startsWith('### ') || line.startsWith('## ') || line.startsWith('# ')) {
-          return (
-            <div key={idx} className="text-[13.5px] font-semibold pt-1.5 break-words" style={{ color: 'var(--hb-text)' }}>
-              {renderInline(line.replace(/^#{1,3}\s+/, ''))}
+    <>
+      <section className={card}>
+        <div className="flex items-center gap-3">
+          <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl"
+            style={{ backgroundColor: 'rgba(var(--hb-primary-rgb), 0.12)', color: 'var(--hb-primary)' }}>
+            <HacIcon glyph={ready ? 'Check' : 'Update'} size={24} className={busy ? 'animate-spin' : ''} />
+          </span>
+          <div className="min-w-0">
+            <h2 role="status" className="text-[17px] font-semibold [overflow-wrap:anywhere]">{title()}</h2>
+            <div className="text-[12.5px] text-[var(--hb-text-muted)] [overflow-wrap:anywhere]">
+              {appName} v{currentVersion}
+              {hasUpdate && release && <> → {release.latestTag}{asset && <> · DMG {formatBytes(asset.size)}</>}</>}
+              {!hasUpdate && <> · {state.macAutomatic
+                ? t('自动检查已开启', '自動檢查已開啟', 'Automatic checks on')
+                : t('自动检查已关闭', '自動檢查已關閉', 'Automatic checks off')}</>}
             </div>
-          )
-        }
-        if (/^[-*•]\s+/.test(line)) {
-          return (
-            <div key={idx} className="flex items-start gap-2.5 pl-0.5 min-w-0 w-full">
-              <span className="h-1.5 w-1.5 rounded-full mt-[7px] shrink-0" style={{ backgroundColor: 'var(--hb-primary)' }} />
-              <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">
-                {renderInline(line.replace(/^[-*•]\s+/, ''))}
-              </span>
-            </div>
-          )
-        }
-        return (
-          <div key={idx} className="min-w-0 break-words [overflow-wrap:anywhere]">
-            {renderInline(line)}
           </div>
-        )
-      })}
-    </div>
+        </div>
+        {phase === 'DOWNLOADING' && (
+          <div className="space-y-1.5">
+            <progress className="block w-full h-2 accent-[var(--hb-primary)]" max={100} value={percent}
+              aria-label={t('下载进度', '下載進度', 'Download progress')} />
+            <div className="flex flex-wrap justify-between gap-x-3 text-[12px] tabular-nums text-[var(--hb-text-muted)]">
+              <span>{formatBytes(state.downloadedBytes)}{total > 0 && <> / {formatBytes(total)} · {percent}%</>}</span>
+              <span>{formatSpeed(state.speedBytesPerSec)}</span>
+            </div>
+          </div>
+        )}
+        {error && (
+          <p role="status" className="text-[13px] leading-relaxed [overflow-wrap:anywhere]"
+            style={{ color: error === 'mac_update_cancelled' || error === 'mac_update_busy' ? 'var(--hb-text-muted)' : 'var(--hb-red)' }}>
+            {macUpdateMessage(error, t)}
+          </p>
+        )}
+        {!busy && (
+          <div className="flex flex-wrap items-center gap-2">
+            {canDownload && (
+              <PrismPillButton variant="primary" glyph="Download" onClick={() => void download()}>
+                {phase === 'FAILED' ? t('重新下载', '重新下載', 'Retry Download') : t('下载更新', '下載更新', 'Download Update')}
+              </PrismPillButton>
+            )}
+            {ready && (
+              <PrismPillButton variant="primary" disabled={!idle} onClick={() => void install()}>
+                {t('安装并重启', '安裝並重新啟動', 'Install and Restart')}
+              </PrismPillButton>
+            )}
+            {canCancel ? (
+              <PrismPillButton variant="ghost" onClick={() => void cancel()}>
+                {phase === 'READY' ? t('移除安装包', '移除安裝檔', 'Discard Download') : t('取消下载', '取消下載', 'Cancel Download')}
+              </PrismPillButton>
+            ) : (
+              <PrismPillButton variant={canDownload ? 'ghost' : 'primary'} onClick={onCheck}>
+                {t('检查更新', '檢查更新', 'Check for Updates')}
+              </PrismPillButton>
+            )}
+          </div>
+        )}
+      </section>
+      {release && (
+        <section className={card}>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="font-semibold text-[15px]">{t('更新日志', '更新日誌', 'Release Notes')} · {release.latestTag}</h3>
+            {hasUpdate && (
+              <button type="button" className="text-[12px] text-[var(--hb-primary)] inline-flex items-center gap-1 hover:underline"
+                onClick={() => void window.hacbox.updateOpenRelease().catch(() => toast(
+                  t('无法打开发行页。', '無法開啟發行頁。', 'Could not open the release page.'), 'error'))}>
+                <HacIcon glyph="Link" size={13} />{t('发布页', '發行頁', 'Release page')}
+              </button>
+            )}
+          </div>
+          <div className="text-[13px] max-h-[240px] overflow-y-auto">
+            {release.releaseNotes.trim() ? <ReleaseNotesMarkdown text={release.releaseNotes} />
+              : <p className="text-[var(--hb-text-muted)]">{resolveStrings(language).updatePromptNoNotes}</p>}
+          </div>
+        </section>
+      )}
+    </>
   )
 }
 
@@ -744,7 +826,6 @@ export const UpdatePage: React.FC<{ embedded?: boolean }> = ({ embedded = false 
   const status = useAppStore((s) => s.status)
   const meta = useAppStore((s) => s.meta)
   const updateState = useAppStore((s) => s.updateState)
-  const toast = useAppStore((s) => s.toast)
   const updateTab = useAppStore((s) => s.updateTab)
   const setUpdateTab = useAppStore((s) => s.setUpdateTab)
   const checkDesktopUpdate = useAppStore((s) => s.checkDesktopUpdate)
@@ -764,14 +845,13 @@ export const UpdatePage: React.FC<{ embedded?: boolean }> = ({ embedded = false 
   if (!settings) return null
 
   const lang = settings.language || 'ZH_CN'
-  const t = macText(lang)
   const strings = resolveStrings(lang)
   const isEn = lang === 'EN'
   const phase = updateState?.phase || 'IDLE'
   const checking = phase === 'CHECKING'
   const canCheck = !checking && phase !== 'DOWNLOADING' && phase !== 'VERIFYING' && phase !== 'INSTALLING'
   const release = updateState?.release || null
-  const currentVersion = updateState?.currentVersion || meta?.appVersion || (isMacDesktop ? '1.0.2' : '0.2.4')
+  const currentVersion = updateState?.currentVersion || meta?.appVersion || (isMacDesktop ? macFallbackVersion : '0.2.4')
   const currentCoreVersion = status?.singBoxVersion || '1.14.6'
 
   const majorMinor = (() => {
@@ -884,48 +964,7 @@ export const UpdatePage: React.FC<{ embedded?: boolean }> = ({ embedded = false 
 
         <div key={updateTab} className="hb-page-enter min-w-0 w-full space-y-4">
           {isMacDesktop && updateTab === 'app' ? (
-            <div className="hb-update-glass-panel rounded-[20px] p-5 text-[14px] leading-relaxed space-y-4">
-              <div>
-                <h2 className="text-[18px] font-semibold">{appName} v{currentVersion}</h2>
-                <p className="text-[13px] mt-1.5" style={{ color: 'var(--hb-text-muted)' }}>
-                  {isMacLab ? t('隔离测试版仅使用本地端口，已停用软件更新。',
-                    '隔離測試版僅使用本機連接埠，已停用軟體更新。',
-                    'This isolated build only uses local ports. Software updates are disabled.')
-                    : macEdition !== 'release' || updateState?.macAutomatic === undefined
-                      ? t('此构建未配置更新来源。', '此版本未設定更新來源。', 'No update source is configured for this build.')
-                      : t('在 GitHub 上检查正式版。不会自动下载、安装或重启。',
-                        '在 GitHub 上檢查正式版。不會自動下載、安裝或重新啟動。',
-                        'Checks stable releases on GitHub. No automatic download, installation or restart.')}
-                </p>
-              </div>
-              {macEdition === 'release' && updateState?.macAutomatic !== undefined && (
-                <>
-                  <div role="status" aria-live="polite" className="text-[14px] font-medium">
-                    {checking ? t('正在检查更新…', '正在檢查更新…', 'Checking for updates…')
-                      : phase === 'FAILED' ? t('无法检查更新，请稍后重试。', '無法檢查更新，請稍後重試。', 'Update check failed. Try again later.')
-                      : release ? hasNewApp ? t('发现新版本 ', '發現新版本 ', 'Update available ') + release.latestTag
-                        : t('已是最新版本', '已是最新版本', 'Up to date')
-                      : updateState.macAutomatic ? t('自动检查已开启', '自動檢查已開啟', 'Automatic checks are on')
-                        : t('自动检查已关闭', '自動檢查已關閉', 'Automatic checks are off')}
-                  </div>
-                  {hasNewApp && release?.releaseNotes && (
-                    <div className="whitespace-pre-wrap break-words max-h-[200px] overflow-y-auto text-[13px]">{release.releaseNotes}</div>
-                  )}
-                  <div className="flex flex-wrap items-center gap-2">
-                    <PrismPillButton variant={hasNewApp ? 'ghost' : 'primary'} disabled={!canCheck} onClick={handleRunCheck}>
-                      {t('检查更新', '檢查更新', 'Check for Updates')}
-                    </PrismPillButton>
-                    {hasNewApp && release && (
-                      <PrismPillButton variant="primary" disabled={checking}
-                        onClick={() => void window.hacbox.updateOpenRelease().catch(() => toast(
-                          t('无法打开发行页。', '無法開啟發行頁。', 'Could not open the release page.'), 'error'))}>
-                        {t('前往 GitHub 查看 ', '前往 GitHub 查看 ', 'View on GitHub ')}{release.latestTag}
-                      </PrismPillButton>
-                    )}
-                  </div>
-                </>
-              )}
-            </div>
+            <MacSoftwareUpdate currentVersion={currentVersion} language={lang} onCheck={handleRunCheck} />
           ) : updateTab === 'app' ? (
             <>
               {/* Centered App Hero Stage — 1:1 Android UpdateScreen.kt vertical rhythm */}

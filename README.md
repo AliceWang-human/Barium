@@ -21,6 +21,8 @@
 
 **[下载 Mac 版](https://github.com/AliceWang-human/Barium/releases/latest)** · [安装指南](docs/guide.md) · [版本记录](https://github.com/AliceWang-human/Barium/releases) · [源码构建](desktop/README.md)
 
+从 [v1.0.4](docs/releases/v1.0.4.md) 起，在「工具 → Barium」里就能阅读更新日志、下载新版并确认安装。使用更早版本的用户需要先手动安装一次。
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/dashboard-dark.png">
   <img src="docs/screenshots/dashboard-light.png" width="100%" alt="经典卡片仪表盘显示当前节点、出口 IP、出站模式与实时流量">

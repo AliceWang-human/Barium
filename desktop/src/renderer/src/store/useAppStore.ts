@@ -1,7 +1,7 @@
 import { defaultMixedPort, isMacDesktop, macEdition } from '@/utils/identity'
 import {
   canInstallMacService, canRevokeMacService, macInstallError, macRevokeError, macNetworkError, macPowerState, macProxyWarning,
-  macServiceRecovering, macStateError, macText, type MacMode, type MacNetworkAction
+  macServiceRecovering, macStateError, macText, macUpdateActions, macUpdateIdle, type MacMode, type MacNetworkAction
 } from '@/utils/macAccess'
 import { create } from 'zustand'
 import { resolveStrings } from '@/i18n/strings'
@@ -2284,8 +2284,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   setMacAutomatic: async (enabled) => {
     if (macEdition !== 'release') return
+    const previous = get().updateState
     try {
-      set({ updateState: await window.hacbox.updateSetAutomatic(enabled) })
+      const st = await window.hacbox.updateSetAutomatic(enabled)
+      if (get().updateState === previous) set({ updateState: st })
     } catch {
       get().toast(macText(get().settings?.language)(
         '无法保存自动检查设置。', '無法儲存自動檢查設定。', 'Could not save the update preference.'
@@ -2294,9 +2296,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
   checkDesktopUpdate: async () => {
     if (isMacDesktop && macEdition !== 'release') return
+    const previous = get().updateState
     try {
       const st = await window.hacbox.updateCheck()
-      set({ updateState: st })
+      if (!isMacDesktop || get().updateState === previous) set({ updateState: st })
     } catch {
       get().toast(macText(get().settings?.language)(
         '检查更新失败，请稍后重试。', '檢查更新失敗，請稍後重試。', 'Update check failed. Please try again later.'
@@ -2315,9 +2318,17 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   downloadDesktopUpdate: async () => {
-    if (isMacDesktop) return
-    const st = await window.hacbox.updateDownload()
-    set({ updateState: st })
+    const previous = get().updateState
+    if (isMacDesktop && !macUpdateActions(previous).download) return
+    try {
+      const st = await window.hacbox.updateDownload()
+      // A late reply must never undo a cancel, retry, or verification event.
+      if (!isMacDesktop || get().updateState === previous) set({ updateState: st })
+    } catch {
+      get().toast(macText(get().settings?.language)(
+        '下载失败，请重试。', '下載失敗，請重試。', 'Download failed. Try again.'
+      ), 'error')
+    }
   },
 
   pauseDesktopUpdate: async () => {
@@ -2327,17 +2338,28 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   cancelDesktopUpdate: async () => {
-    if (isMacDesktop) return
-    const st = await window.hacbox.updateCancel()
-    set({ updateState: st })
+    const previous = get().updateState
+    if (isMacDesktop && !macUpdateActions(previous).cancel) return
+    try {
+      const st = await window.hacbox.updateCancel()
+      if (!isMacDesktop || get().updateState === previous) set({ updateState: st })
+    } catch {
+      get().toast(macText(get().settings?.language)(
+        '取消更新失败，请重试。', '取消更新失敗，請重試。', 'Could not cancel the update. Try again.'
+      ), 'error')
+    }
   },
 
   installAndRestartDesktopUpdate: async () => {
-    if (isMacDesktop) return
+    const previous = get().updateState
+    if (isMacDesktop && (!macUpdateActions(previous).ready || !macUpdateIdle(get()))) return
     try {
       await window.hacbox.updateInstallAndRestart()
     } catch (err) {
-      get().toast((err as Error).message, 'error')
+      if (!isMacDesktop) get().toast((err as Error).message, 'error')
+      else if (get().updateState === previous) get().toast(macText(get().settings?.language)(
+        '安装失败，请重试。', '安裝失敗，請重試。', 'Installation failed. Try again.'
+      ), 'error')
     }
   }
 }))

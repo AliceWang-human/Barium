@@ -166,7 +166,8 @@ async function fixture(state = 'RUNNING', overrides = {}, argv = [], platform = 
     automatic: true, triggers: [], cancelled: false,
     getState() { return { macAutomatic: this.automatic, hasUpdate: false } },
     async check(opts) { this.triggers.push(opts.trigger) },
-    cancel() { this.cancelled = true },
+    shutdown() { this.cancelled = true },
+    isPackageBusy() { return !!this.busy },
     setAutomatic(enabled) { this.automatic = enabled; this.notify(this.getState()) }
   }
   let capturedTray = null
@@ -190,6 +191,7 @@ async function fixture(state = 'RUNNING', overrides = {}, argv = [], platform = 
     '../shared/mac-lab.json': product,
     './app-version': { getAppVersion: () => '1.0.0' },
     './mac-disclaimer': { confirmMacNotice },
+    './mac-install': { finishMacUpdate: async () => events.push('finishUpdate') },
     './mac-updates': {
       MacReleaseChecker: function (_dir, _version, changed) {
         macChecks.notify = changed
@@ -705,6 +707,7 @@ test('Windows query-session-end is non-destructive and session-end clears proxy 
       './app-version': { getAppVersion: () => '1.0.0' },
       './mac-disclaimer': { confirmMacNotice: async () => true },
       './mac-updates': {},
+      './mac-install': {},
       '../shared/mac-disclaimer': { MAC_COPYRIGHT: '' },
       './core-client': { CoreClient: function () { return core } },
       './ipc': { registerIpcHandlers() {} },
@@ -798,7 +801,18 @@ test('packaged Mac release checks on startup, wake and in background independent
   assert.equal(f.macChecks.triggers.length, before + 1)
   assert.deepEqual(f.updater.triggers, [])
   f.app.quit()
+  await flush()
   assert.equal(f.macChecks.cancelled, true)
+})
+
+test('relaunch after installing a Mac update stays disconnected without changing normal auto-connect', async () => {
+  const settings = { autoConnect: true, startMinimized: true }
+  const updated = await fixture('STOPPED', settings, ['--show', '--after-update'], 'darwin', 'release')
+  assert(updated.events.includes('finishUpdate'))
+  assert(!updated.events.includes('start'))
+  const normal = await fixture('STOPPED', settings, ['--show'], 'darwin', 'release')
+  assert(normal.events.includes('start'))
+  assert(!normal.events.includes('finishUpdate'))
 })
 
 test('macOS sets isolated session paths before locking and never initializes upstream updates', async () => {

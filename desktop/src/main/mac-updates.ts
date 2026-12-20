@@ -1,9 +1,10 @@
 import { session } from 'electron'
 import { randomUUID } from 'node:crypto'
-import { lstatSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { lstatSync, mkdtempSync, readFileSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import * as source from '../shared/release-source.json'
-import type { DesktopReleaseInfo, DesktopUpdateState } from '../shared/types'
+import type { DesktopReleaseInfo, DesktopUpdateState, ReleaseAssetInfo } from '../shared/types'
+import { downloadInstaller, InvalidPackage, macInstaller, verifyInstaller } from './mac-update-download'
 
 const maxBytes = 512 * 1024
 const hour = 60 * 60 * 1000
@@ -74,8 +75,11 @@ async function latest(repo: string, signal: AbortSignal): Promise<DesktopRelease
   if (data.html_url !== htmlUrl) throw new Error('unexpected source')
   return {
     latestTag: tag, latestVersion: tag.slice(1), htmlUrl, prerelease: false,
-    releaseNotes: typeof data.body === 'string' ? data.body.trim().slice(0, 3000) : '',
-    publishedAt: '', singBoxVersion: '', installerAsset: null, updateAsset: null
+    // The complete JSON response is already bounded. Splitting Markdown mid-block
+    // would break lists, links and fenced code in the release notes.
+    releaseNotes: typeof data.body === 'string' ? data.body.trim().slice(0, 65536) : '',
+    publishedAt: typeof data.published_at === 'string' ? data.published_at : '',
+    singBoxVersion: '', installerAsset: macInstaller(repo, tag, data.assets), updateAsset: null
   }
 }
 
@@ -89,19 +93,30 @@ function automaticEnabled(file: string): boolean {
   }
 }
 
-// This checker has no package installer or proxy management capabilities.
+const emptyPackage = {
+  downloadedBytes: 0, totalBytes: 0, speedBytesPerSec: 0, readyFilePath: '', targetVersion: '', sha256Verified: false
+}
+
 export class MacReleaseChecker {
   private readonly repo = repository()
   private readonly file: string
   private state: DesktopUpdateState
   private nextAutomatic = 0
   private pending?: { controller: AbortController; result: Promise<DesktopUpdateState> }
+  private pkg?: { controller: AbortController; result: Promise<DesktopUpdateState>; installing: boolean }
+  private image = ''
+  private closed = false
 
-  constructor(dir: string, currentVersion: string, private readonly changed: (state: DesktopUpdateState) => void) {
+  constructor(
+    private readonly dir: string,
+    currentVersion: string,
+    private readonly changed: (state: DesktopUpdateState) => void,
+    private readonly install?: (file: string, asset: ReleaseAssetInfo, version: string) => Promise<void>
+  ) {
     this.file = join(dir, 'release-check.json')
     this.state = {
       phase: 'IDLE', currentVersion, checkedAtMs: 0, hasUpdate: false, release: null,
-      downloadedBytes: 0, totalBytes: 0, speedBytesPerSec: 0, readyFilePath: '', targetVersion: '', error: null,
+      ...emptyPackage, error: null,
       macAutomatic: this.repo ? automaticEnabled(this.file) : undefined
     }
   }
@@ -110,7 +125,7 @@ export class MacReleaseChecker {
 
   private publish(patch: Partial<DesktopUpdateState>): DesktopUpdateState {
     this.state = { ...this.state, ...patch }
-    this.changed(this.state)
+    if (!this.closed) this.changed(this.state)
     return this.state
   }
 
@@ -124,20 +139,40 @@ export class MacReleaseChecker {
       try { unlinkSync(temp) } catch { /* keep the existing preference */ }
       throw error
     }
-    if (!automatic) this.cancel()
+    if (!automatic && this.pending) this.cancel()
     return this.publish({ macAutomatic: automatic })
   }
 
-  cancel(): void {
-    const request = this.pending
-    if (!request) return
+  isPackageBusy(): boolean {
+    return !!this.pkg || this.state.phase === 'READY' || this.state.phase === 'INSTALLING'
+  }
+
+  private discard(file = this.image): void {
+    if (!file) return
+    // Only remove the expected file and its empty, private directory.
+    try { unlinkSync(file) } catch { /* may not have opened yet */ }
+    try { rmdirSync(dirname(file)) } catch { /* do not remove unrelated contents */ }
+    if (this.image === file) this.image = ''
+  }
+
+  cancel(): DesktopUpdateState {
+    if (this.state.phase === 'INSTALLING') return this.state
+    const request = this.pending ?? this.pkg
     this.pending = undefined
-    request.controller.abort()
-    this.publish({ phase: 'IDLE' })
+    this.pkg = undefined
+    request?.controller.abort()
+    this.discard()
+    return this.publish({ ...emptyPackage, phase: 'IDLE', error: null })
+  }
+
+  shutdown(): void {
+    this.closed = true
+    if (this.state.phase !== 'INSTALLING') this.cancel()
   }
 
   check(opts?: { silent?: boolean }): Promise<DesktopUpdateState> {
-    if (!this.repo || (opts?.silent && (!this.state.macAutomatic || Date.now() < this.nextAutomatic))) {
+    if (this.closed || !this.repo || this.isPackageBusy() ||
+        (opts?.silent && (!this.state.macAutomatic || Date.now() < this.nextAutomatic))) {
       return Promise.resolve(this.state)
     }
     if (this.pending) return this.pending.result
@@ -156,7 +191,7 @@ export class MacReleaseChecker {
     }).catch(() => {
       if (controller !== this.pending?.controller) return this.state
       this.nextAutomatic = Date.now() + hour / 2
-      return this.publish({ phase: 'FAILED', error: 'mac_update_unavailable' })
+      return this.publish({ phase: 'FAILED', error: 'mac_update_unavailable', release: null, hasUpdate: false })
     }).finally(() => {
       clearTimeout(timer)
       if (controller === this.pending?.controller) this.pending = undefined
@@ -164,5 +199,69 @@ export class MacReleaseChecker {
     this.pending = { controller, result }
     this.publish({ phase: 'CHECKING', error: null })
     return result
+  }
+
+  download(): Promise<DesktopUpdateState> { return this.runPackage(false) }
+  installAndRestart(): Promise<DesktopUpdateState> { return this.runPackage(true) }
+
+  private runPackage(installing: boolean): Promise<DesktopUpdateState> {
+    if (this.pkg?.installing === installing) return this.pkg.result
+    const { phase, release, hasUpdate } = this.state
+    if (this.closed || this.pending || this.pkg || !hasUpdate || !release ||
+        phase === 'INSTALLING' || installing !== (phase === 'READY')) return Promise.resolve(this.state)
+    const asset = release.installerAsset
+    if (!asset) return Promise.resolve(this.publish({ phase: 'FAILED', error: 'mac_update_no_asset' }))
+    const controller = new AbortController()
+    let created = ''
+    const result = Promise.resolve().then(async () => {
+      controller.signal.throwIfAborted()
+      if (installing) return this.applyPackage(asset, release.latestVersion, controller)
+      created = join(mkdtempSync(join(this.dir, 'barium-update-')), asset.name)
+      this.image = created
+      await downloadInstaller(created, asset, controller, (downloadedBytes, speedBytesPerSec) => {
+        if (!controller.signal.aborted) this.publish({ downloadedBytes, speedBytesPerSec })
+      })
+      controller.signal.throwIfAborted()
+      this.publish({ phase: 'VERIFYING', downloadedBytes: asset.size, speedBytesPerSec: 0 })
+      await verifyInstaller(created, asset, controller.signal)
+      controller.signal.throwIfAborted()
+      return this.publish({ phase: 'READY', sha256Verified: true, targetVersion: release.latestVersion })
+    }).catch(error => {
+      if (this.pkg?.controller !== controller) return this.state
+      this.discard()
+      return this.publish({
+        ...emptyPackage, phase: 'FAILED',
+        error: installing || error instanceof InvalidPackage ? 'mac_update_invalid' : 'mac_update_download_failed'
+      })
+    }).finally(() => {
+      if (this.pkg?.controller === controller) this.pkg = undefined
+      // Cancellation can race an asynchronous open. Retry only this job's
+      // cleanup once it has closed every file, even if a new job has started.
+      else if (created) this.discard(created)
+    })
+    this.pkg = { controller, result, installing }
+    this.publish(installing ? { phase: 'VERIFYING', error: null } :
+      { ...emptyPackage, phase: 'DOWNLOADING', totalBytes: asset.size, error: null })
+    return result
+  }
+
+  private async applyPackage(
+    asset: ReleaseAssetInfo, version: string, controller: AbortController
+  ): Promise<DesktopUpdateState> {
+    await verifyInstaller(this.image, asset, controller.signal)
+    controller.signal.throwIfAborted()
+    this.publish({ phase: 'INSTALLING' })
+    try {
+      if (!this.install) throw new Error('mac_update_install_failed')
+      await this.install(this.image, asset, version)
+      this.discard()
+      return this.state
+    } catch (error) {
+      const reason = (error as Error)?.message
+      if (reason === 'mac_update_invalid' || this.closed) throw error
+      const code = reason === 'mac_update_cancelled' ? null :
+        reason === 'mac_update_busy' || reason === 'mac_update_location' ? reason : 'mac_update_install_failed'
+      return this.publish({ phase: 'READY', error: code })
+    }
   }
 }

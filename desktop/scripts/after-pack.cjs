@@ -165,6 +165,12 @@ module.exports = async function afterPack(context) {
       throw new Error('Unexpected native components for this macOS edition')
     }
     if (build.edition === 'release') {
+      // The swap utility runs only during a confirmed update, as the current
+      // user. Include it in the usual nested signing pass below.
+      const helpers = path.join(bundle, 'Contents', 'Helpers')
+      fs.mkdirSync(helpers, { recursive: true })
+      execFileSync('/usr/bin/clang', ['-Os', '-Wall', '-Werror', '-arch', 'arm64',
+        '-mmacosx-version-min=12.0', path.join(__dirname, 'mac-swap.c'), '-o', path.join(helpers, 'BariumSwap')])
       execFileSync('/usr/bin/codesign', ['--verify', '--strict', helper])
       const metadata = execFileSync('go', ['version', '-m', helper], { encoding: 'utf8' })
       if (!metadata.includes('/cmd/boreal-network') || !metadata.includes('mac_network_helper') ||

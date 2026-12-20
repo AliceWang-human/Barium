@@ -170,6 +170,7 @@ export class CoreClient extends EventEmitter {
   private pending = new Map<number, PendingCall>()
   private mode: 'service' | 'stdio' = 'stdio'
   private shuttingDown = false
+  private committingUpdate = false
   private startPromise: Promise<void> | null = null
   private desiredLogStream = false
   private logStreamSeq = 0
@@ -308,6 +309,7 @@ export class CoreClient extends EventEmitter {
   }
 
   private async start(reconnect: boolean): Promise<{ mode: 'service' | 'stdio' }> {
+    if (this.committingUpdate) throw new Error('mac_update_busy')
     if (this.shuttingDown) throw new Error('Core client is shutting down')
     // Wake notifications, background refreshes and reconnects must never
     // repeat a denied Keychain prompt. Only the explicit Retry action clears it.
@@ -873,6 +875,7 @@ export class CoreClient extends EventEmitter {
   }
 
   public async call<T = unknown>(method: string, params?: unknown, timeoutMs = 35000): Promise<T> {
+    if (this.committingUpdate) throw new Error('mac_update_busy')
     if (isMacOS && method === 'core/stop') {
       if (this.macStopInFlight) return this.macStopInFlight as Promise<T>
       this.macStopSequence++
@@ -962,7 +965,7 @@ export class CoreClient extends EventEmitter {
       }
     }
     // connect() and the service preflight can finish after a later Stop.
-    if (start && (this.shuttingDown || sequence !== this.macStopSequence)) throw new Error('mac_start_cancelled')
+    if (start && (this.shuttingDown || this.committingUpdate || sequence !== this.macStopSequence)) throw new Error('mac_start_cancelled')
     if (isMacOS && method === 'core/stop') return this.stopMacCore<T>(timeoutMs)
     const result = await this.sendRawCall<T>(method, params, timeoutMs)
     if (!isMacOS && (method === 'privilege/install' || method === 'privilege/uninstall')) this.privilegeChanged = true
@@ -1156,6 +1159,49 @@ export class CoreClient extends EventEmitter {
     }
     this.disconnectTransport(false)
     return true
+  }
+
+  // Never spawn/reconnect a core to infer whether replacing this app is safe.
+  // Re-read the same live transport after the user confirms and staging finishes.
+  public async assertMacUpdateIdle(): Promise<void> {
+    const child = this.child
+    const socket = this.socket
+    const busy = () => this.shuttingDown || this.startPromise || this.macStopInFlight ||
+      this.installingHelper || this.pending.size ||
+      (socket ? socket.destroyed || !this.background || this.background.legacy ||
+        this.background.pid !== this.macLastBackground?.pid : !!this.macLastBackground) ||
+      child !== this.child || socket !== this.socket
+    if (!isMacOS || lab.edition !== 'release' || (!child && !socket) || busy()) throw new Error('mac_update_busy')
+    const snap = await this.sendRawCall<StateSnapshot>('state/get', {}, 4000).catch(() => null)
+    const status = snap?.status
+    if (busy() || status?.state !== 'STOPPED' || status.macNetwork?.edition !== 'release' ||
+        status.systemProxyActive !== false || status.tunActive !== false || status.proxyRecoveryPending ||
+        status.systemProxyWaiting || status.macStopDeferred) throw new Error('mac_update_busy')
+  }
+
+  public async commitMacUpdate(replace: () => void): Promise<void> {
+    if (this.committingUpdate) throw new Error('mac_update_busy')
+    this.committingUpdate = true
+    try {
+      await this.assertMacUpdateIdle()
+      const child = this.child
+      // Use normal shutdown and its proxy recovery checks before any replacement.
+      await this.shutdown().catch(() => { throw new Error('mac_update_busy') })
+      try {
+        if (child && child.exitCode == null && child.signalCode == null) {
+          await once(child, 'exit', { signal: AbortSignal.timeout(6000) }).catch(() => {
+            throw new Error('mac_update_busy')
+          })
+        }
+        replace()
+      } catch (error) {
+        this.shuttingDown = false
+        this.scheduleMacRetry()
+        throw error
+      }
+    } finally {
+      this.committingUpdate = false
+    }
   }
 
   public async shutdown(): Promise<void> {

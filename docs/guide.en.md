@@ -57,7 +57,11 @@ Connect with both switches off. In **Tools → Developer Tools**, click **Link**
 
 ## Updates and privacy
 
-Barium checks for stable releases by default. Turn this off in **Tools → Settings → Automatic Update Checks**, or check manually under **Tools → Barium**. You choose when to download and install an update.
+Barium checks for stable releases by default. Turn this off in **Tools → Settings → Automatic Update Checks**, or check manually under **Tools → Barium**.
+
+Starting with v1.0.4, choose **Download Update** in the prompt or on the update page. You can keep using your connection or cancel the download. Once verification finishes, disconnect Barium, choose **Install and Restart**, and confirm. Barium stays disconnected on this first restart. Your usual startup preferences apply on subsequent launches.
+
+To install an update in the app, run Barium from Applications with permission to replace it. If you have v1.0.3 or earlier, install the new version manually once.
 
 Update checks request public release information from GitHub without sending your nodes, subscriptions, or local configuration. Checking your exit IP, refreshing subscriptions, and testing connections contact the respective services. Keep credentials out of shared configurations, backups, and logs. Only enable cloud sync with storage you control.
 

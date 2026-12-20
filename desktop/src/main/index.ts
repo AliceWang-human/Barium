@@ -10,6 +10,7 @@ import { registerIpcHandlers } from './ipc'
 import { UserSessionSysProxy } from './sysproxy'
 import { TrayController } from './tray'
 import { MacReleaseChecker } from './mac-updates'
+import { finishMacUpdate, installMacUpdate } from './mac-install'
 import { DesktopUpdater, type AutoCheckTrigger } from './updater'
 import type { CoreStatus, DesktopUpdateState, StateSnapshot } from '../shared/types'
 import { SnapshotVersionGuard } from '../shared/types'
@@ -50,6 +51,8 @@ let closeToTray = true
 let autoCheckUpdate = !isMacOS
 let updater: DesktopUpdater | undefined
 let macChecker: MacReleaseChecker | undefined
+let updateCommitted = false
+let quitAfterStaging = false
 let windowReady = false
 let showRequested = false
 let mainReadyAtMs = 0
@@ -66,6 +69,7 @@ const RESUME_UPDATE_DELAY_MS = 3_000
 const FOREGROUND_STARTUP_GRACE_MS = 5_000
 const PERIODIC_UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000
 const forceShowOnLaunch = process.argv.includes('--show')
+const afterMacUpdate = isMacOS && lab.edition === 'release' && process.argv.includes('--after-update')
 const lightweight = new LightweightController(enterLightweight)
 
 const DASHBOARD_PARTITION = 'singbox-dashboard'
@@ -668,7 +672,8 @@ async function enterLightweight(mode: LightweightMode, current: () => boolean, s
     !isQuitting &&
     (!mainWindow?.isVisible() || mainWindow.isMinimized()) &&
     !tray.isMenuOpen() &&
-    !updater?.isPackageBusy()
+    !updater?.isPackageBusy() &&
+    !macChecker?.isPackageBusy()
   if (!idle()) return 'busy'
 
   if (mainWindow) {
@@ -772,7 +777,7 @@ app.whenReady().then(async () => {
     copyright: isMacOS ? MAC_COPYRIGHT : 'Copyright © 2026 hacrubin'
   })
 
-  // Mac uses a read-only release checker. Lab has no update transport.
+  // Only packaged Mac releases may download and install. Lab has no update transport.
   if (isMacOS && lab.edition === 'release' && app.isPackaged) {
     macChecker = new MacReleaseChecker(app.getPath('userData'), getAppVersion(), (state) => {
       const enabled = state.macAutomatic === true
@@ -788,6 +793,18 @@ app.whenReady().then(async () => {
       syncTrayUpdateState(state)
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('hacbox:updateState', state)
+      }
+    }, async (file, asset, version) => {
+      if (isQuitting || quitCleanupStarted) throw new Error('mac_update_busy')
+      try {
+        await installMacUpdate(core, file, asset, version, () => quitAfterStaging)
+        updateCommitted = true
+      } finally {
+        // Let the checker discard its private DMG before running quit cleanup.
+        if (updateCommitted || quitAfterStaging) setImmediate(() => {
+          quitAfterStaging = false
+          app.quit()
+        })
       }
     })
     autoCheckUpdate = macChecker.getState().macAutomatic === true
@@ -913,7 +930,7 @@ app.whenReady().then(async () => {
     startMinimized = snap.settings.startMinimized && !resuming && !forceShowOnLaunch
     tray.updateState(snap)
     if (
-      snap.settings.autoConnect &&
+      !afterMacUpdate && snap.settings.autoConnect &&
       snap.status.state === 'STOPPED' &&
       (snap.profiles?.length ?? 0) > 0 &&
       !core.isStaleServiceSkipped()
@@ -925,6 +942,7 @@ app.whenReady().then(async () => {
         }
       })
     }
+    if (afterMacUpdate) void finishMacUpdate().catch(() => undefined)
   } catch (err) {
     console.error('[main] failed to connect hacbox-core:', err)
     sysProxy.recoverStale?.()
@@ -960,17 +978,20 @@ app.on('before-quit', async (e) => {
     // Repeated Cmd-Q must not bypass an in-flight proxy restore.
     e.preventDefault()
     if (quitCleanupStarted) return
+    if (!updateCommitted && macChecker?.getState().phase === 'INSTALLING') {
+      quitAfterStaging = true
+      return
+    }
   }
   isQuitting = true
   clearUpdateTimers()
-  macChecker?.cancel()
   finishSnapshotRefresh()
   lightweight.setHidden(false)
   if (!quitCleanupStarted) {
     quitCleanupStarted = true
     if (safeQuit) {
       try {
-        await core.shutdown()
+        if (!updateCommitted) await core.shutdown()
       } catch (error) {
         // Keep the tray, transport and retry controls available after a rejected quit.
         quitCleanupStarted = false
@@ -999,6 +1020,7 @@ app.on('before-quit', async (e) => {
     } else {
       e.preventDefault()
     }
+    macChecker?.shutdown()
     // Release builds keep the window until the core acknowledges a safe stop.
     mainWindow?.destroy()
     destroyWindowsSessionGuardWindow()

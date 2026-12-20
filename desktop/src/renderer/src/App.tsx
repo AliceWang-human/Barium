@@ -1,5 +1,5 @@
-import { isMacDesktop, macEdition } from '@/utils/identity'
-import { macText } from '@/utils/macAccess'
+import { isMacDesktop, macEdition, macFallbackVersion } from '@/utils/identity'
+import { macText, macUpdateActions } from '@/utils/macAccess'
 import { desktopNetwork } from '@shared/types'
 import React, { useEffect, useRef, useState } from 'react'
 import { MacNetworkService } from '@/components/MacNetworkService'
@@ -63,6 +63,7 @@ export default function App(): React.ReactElement {
   const settings = useAppStore((s) => s.settings)
   const meta = useAppStore((s) => s.meta)
   const updateState = useAppStore((s) => s.updateState)
+  const downloadDesktopUpdate = useAppStore((s) => s.downloadDesktopUpdate)
   const privilege = useAppStore((s) => s.privilege)
   const canTun = useAppStore((s) => (!isMacDesktop || !s.coreDisconnected) && desktopNetwork(macEdition, s.status?.macNetwork).tun)
   const onboardingOpen = useAppStore((s) => s.onboardingOpen)
@@ -179,6 +180,15 @@ export default function App(): React.ReactElement {
 
   const strings = resolveStrings(settings?.language || 'ZH_CN')
   const isUpgrade = Boolean(!isMacDesktop && privilege?.serviceInstalled && !privilege?.tunReady)
+  const onUpdatesScreen = subPage === 'updates' || (activeTab === 'tools' && toolsDetail === 'updates')
+  const latestUpdateVersion = updateState?.release?.latestVersion || ''
+  const macUpdate = isMacDesktop && updateState ? macUpdateActions(updateState) : null
+  useEffect(() => {
+    // A manual check should not trigger a second announcement on leaving the page.
+    if (isMacDesktop && onUpdatesScreen && updateState?.hasUpdate && latestUpdateVersion) {
+      setSessionDismissedUpdateVersion(latestUpdateVersion)
+    }
+  }, [onUpdatesScreen, latestUpdateVersion, updateState?.hasUpdate])
 
   // Do not show a blank profile list or stale credentials while local data
   // is unreadable. Keep the recovery instructions visible until a snapshot.
@@ -251,8 +261,6 @@ export default function App(): React.ReactElement {
   }
 
   const pageKey = subPage ? `sub:${subPage}` : `tab:${activeTab}`
-  const onUpdatesScreen = subPage === 'updates' || (activeTab === 'tools' && toolsDetail === 'updates')
-  const latestUpdateVersion = updateState?.release?.latestVersion || ''
   const updateBusyPhase =
     updateState?.phase === 'DOWNLOADING' ||
     updateState?.phase === 'VERIFYING' ||
@@ -260,7 +268,8 @@ export default function App(): React.ReactElement {
   const showStartupUpdatePrompt = Boolean(
     ready &&
       settings &&
-      (isMacDesktop ? macEdition === 'release' && updateState?.macAutomatic === true : settings.autoCheckUpdate !== false) &&
+      (isMacDesktop ? macEdition === 'release' && updateState?.macAutomatic === true &&
+        (updateState.phase === 'IDLE' || macUpdate?.ready) : settings.autoCheckUpdate !== false) &&
       !onboardingOpen &&
       !tunPromptOpen &&
       !onUpdatesScreen &&
@@ -284,15 +293,18 @@ export default function App(): React.ReactElement {
         <StartupUpdateDialog
           open={showStartupUpdatePrompt}
           language={settings?.language || 'ZH_CN'}
-          currentVersion={updateState?.currentVersion || meta?.appVersion || (isMacDesktop ? '1.0.2' : '0.2.8')}
+          currentVersion={updateState?.currentVersion || meta?.appVersion || (isMacDesktop ? macFallbackVersion : '0.2.8')}
           latestVersion={latestUpdateVersion}
           releaseNotes={updateState?.release?.releaseNotes || ''}
-          actionLabel={isMacDesktop ? macText(settings?.language)('查看更新', '查看更新', 'View Update') : undefined}
-          isReadyToInstall={updateState?.phase === 'READY'}
+          actionLabel={isMacDesktop ? macUpdate?.download
+            ? macText(settings?.language)('下载更新', '下載更新', 'Download Update')
+            : macText(settings?.language)('查看更新', '查看更新', 'View Update') : undefined}
+          isReadyToInstall={isMacDesktop ? !!macUpdate?.ready : updateState?.phase === 'READY'}
           onUpdateNow={() => {
             setSessionDismissedUpdateVersion(latestUpdateVersion)
             setUpdateTab('app')
             openSubPage('updates')
+            if (macUpdate?.download) void downloadDesktopUpdate()
           }}
           onLater={() => setSessionDismissedUpdateVersion(latestUpdateVersion)}
           onSkipVersion={() => {

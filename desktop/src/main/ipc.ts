@@ -206,9 +206,9 @@ export function registerIpcHandlers(
   })
 
   const checker = process.platform === 'darwin' ? macChecker : updater
-  const requireUpdater = (): DesktopUpdater => {
-    if (process.platform === 'darwin' || !updater) throw new Error('App updates are disabled in this build')
-    return updater
+  const requireUpdater = () => {
+    if (!checker) throw new Error('App updates are disabled in this build')
+    return checker
   }
   handle('hacbox:update:getState', () => checker?.getState() ?? null)
   handle('hacbox:update:check', (_event, opts?: { silent?: boolean }) => {
@@ -224,9 +224,12 @@ export function registerIpcHandlers(
     })
   }
   handle('hacbox:update:download', () => requireUpdater().download())
-  handle('hacbox:update:pause', () => requireUpdater().pause())
+  handle('hacbox:update:pause', () => {
+    if (process.platform === 'darwin' || !updater) throw new Error('Pausing is disabled in this build')
+    return updater.pause()
+  })
   handle('hacbox:update:cancel', () => requireUpdater().cancel())
-  handle('hacbox:update:installAndRestart', () => requireUpdater().installAndRestart())
+  handle('hacbox:update:installAndRestart', () => requireUpdater().installAndRestart().then(() => undefined))
 
   handle('hacbox:nav:consumePending', () => consumePendingRoute?.() ?? null)
 
