@@ -125,6 +125,9 @@ type ProxyConfig struct {
 	WgPreSharedKey           string              `json:"wgPreSharedKey,omitempty"`
 	WgLocalAddresses         []string            `json:"wgLocalAddresses,omitempty"`
 	WgReserved               []int               `json:"wgReserved,omitempty"`
+	WgAllowedIPs             []string            `json:"wgAllowedIPs,omitempty"`
+	WgPersistentKeepalive    uint16              `json:"wgPersistentKeepalive,omitempty"`
+	WgAdditionalPeers        []WireGuardPeer     `json:"wgAdditionalPeers,omitempty"`
 	WgMtu                    int                 `json:"wgMtu,omitempty"`
 	SsrProtocol              string              `json:"ssrProtocol,omitempty"`
 	SsrProtocolParam         string              `json:"ssrProtocolParam,omitempty"`
@@ -210,8 +213,9 @@ type ProxyGroup struct {
 	TotalBytes           int64     `json:"totalBytes"`
 	ExpireMs             int64     `json:"expireMs"`
 	OrderIndex           int       `json:"orderIndex"`
-	ImportMode           string    `json:"importMode,omitempty"` // "NODES_ONLY" (default) | "FULL_CONFIG"
-	HostsJson            string    `json:"hostsJson,omitempty"`  // Static DNS hosts imported from FULL_CONFIG subscription
+	ImportMode           string    `json:"importMode,omitempty"`      // "NODES_ONLY" (default) | "FULL_CONFIG"
+	DefaultOutbound      string    `json:"defaultOutbound,omitempty"` // FULL_CONFIG: direct, block, pg:<tag>, node:<id>. Empty uses legacy inference.
+	HostsJson            string    `json:"hostsJson,omitempty"`       // Static DNS hosts imported from FULL_CONFIG subscription
 	RoutingProfileID     string    `json:"routingProfileId,omitempty"`
 }
 
@@ -244,6 +248,9 @@ type RoutingRule struct {
 	ProcessNames       string `json:"processNames"`
 	ProcessPaths       string `json:"processPaths"`
 	ProcessPathRegexes string `json:"processPathRegexes"`
+	Invert             bool   `json:"invert,omitempty"`
+	AllowDrop          bool   `json:"allowDrop,omitempty"` // Native reject defaults to allowing drops. Legacy rules use no_drop.
+	RejectMethod       string `json:"rejectMethod,omitempty"`
 	Outbound           string `json:"outbound"` // "direct" | "proxy" | "block" | "pg:<tag>" | "node:<id>"
 	OriginGroupId      int64  `json:"originGroupId,omitempty"`
 	ProfileID          string `json:"profileId,omitempty"`
@@ -355,7 +362,7 @@ type AppSettings struct {
 	SelectedProfileId       int64           `json:"selectedProfileId" mac:"portable"`
 	SelectedGroupId         int64           `json:"selectedGroupId" mac:"portable"`
 	ActiveRoutingProfileID  string          `json:"activeRoutingProfileId,omitempty" mac:"portable"`
-	ResolvedDefaultOutbound string          `json:"-"` // Runtime-only resolved fallback outbound ("proxy" | "direct")
+	ResolvedDefaultOutbound string          `json:"-"` // Runtime-only fallback action or scoped target reference
 	LastProfileByGroup      map[int64]int64 `json:"lastProfileByGroup,omitempty" mac:"portable"`
 	ProxyGridColumns        int             `json:"proxyGridColumns" mac:"portable"`
 	ProxySortMode           string          `json:"proxySortMode" mac:"portable"` // DEFAULT | LATENCY_ASC | NAME_ASC

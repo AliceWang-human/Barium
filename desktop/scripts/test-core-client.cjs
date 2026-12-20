@@ -505,6 +505,57 @@ test('lost background socket uses bounded retries and ignores the retired reader
   assert.deepEqual(methods(), ['auth', 'auth'])
 })
 
+test('background prepare requires a boolean acknowledgement before detaching stdio', async () => {
+  const { client, children, methods, requests, state } = fixture('darwin', 'release')
+  await client.connect()
+  state.blocked.add('core/prepareBackground')
+  const preparing = client.prepareBackground()
+  await flush()
+  assert.equal(methods().at(-1), 'core/prepareBackground')
+  children[0].stdout.emit('data', Buffer.from(JSON.stringify({ id: requests.at(-1).id, result: { ok: false } }) + '\n'))
+  assert.equal(await preparing, false)
+  await flush()
+  assert.equal(methods().at(-1), 'core/cancelBackground')
+  assert.equal(children[0].stdin.writableEnded, false)
+  state.blocked.clear()
+  assert.equal(await client.prepareBackground(), true)
+  assert.equal(client.detachBackground(), true)
+  assert.equal(children[0].stdin.writableEnded, true)
+  assert.equal(children[0].unreferenced, true)
+})
+
+test('release background exit waits for its own acknowledgement across state events', async () => {
+  const { client, daemon, sockets, state, methods, requests, events, retries } = fixture('darwin', 'release')
+  daemon()
+  await client.connect()
+  state.blocked.add('core/exitBackground')
+  const reply = (...frames) => sockets[0].emit('data', Buffer.from(
+    frames.map(frame => JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n').join('')
+  ))
+  const failed = assert.rejects(client.shutdown(), /Core declined background exit/)
+  await flush()
+  assert.equal(methods().at(-1), 'core/exitBackground')
+  reply({ id: requests.at(-1).id, result: { ok: false } })
+  await flush()
+  state.now += 6001 // Bound the endpoint wait even if a malformed result is accepted.
+  await failed
+  assert.equal(sockets[0].destroyed, false)
+  const quitting = client.shutdown()
+  await flush()
+  const id = requests.at(-1).id
+  reply({ method: 'event/coreState', params: { state: 'STOPPING' } }, { id: id - 1, result: true })
+  await flush()
+  assert.equal(sockets[0].destroyed, false)
+  assert.equal(events.at(-1).params.state, 'STOPPING')
+  state.endpoint = null
+  reply({ method: 'event/coreState', params: { state: 'STOPPED' } }, { id, result: true })
+  await quitting
+  assert.equal(events.at(-1).params.state, 'STOPPED')
+  assert.equal(sockets[0].destroyed, true)
+  assert.deepEqual(methods(), ['auth', 'core/exitBackground', 'core/exitBackground'])
+  assert.equal(retries.length, 0)
+})
+
 test('quit during a brief background outage authenticates the same daemon before exit', async () => {
   const { client, daemon, sockets, children, methods, retries } = fixture()
   daemon()

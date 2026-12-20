@@ -62,7 +62,7 @@ func ExtractManualDirectBypassDomains(rules []model.RoutingRule) []string {
 			// OS system proxy cannot evaluate rule-sets, processes, ports, network, CIDRs, or packages.
 			// Once any higher-priority non-direct rule depends on an opaque matcher, stop emitting
 			// further OS bypass exceptions so subsequent direct rules are evaluated safely in-core.
-			if strings.TrimSpace(r.RuleSets) != "" ||
+			if r.Invert || strings.TrimSpace(r.RuleSets) != "" ||
 				strings.TrimSpace(r.Ports) != "" ||
 				strings.TrimSpace(r.Network) != "" ||
 				strings.TrimSpace(r.IpCidrs) != "" ||
@@ -89,7 +89,7 @@ func ExtractManualDirectBypassDomains(rules []model.RoutingRule) []string {
 			}
 			continue
 		}
-		if r.OriginGroupId != 0 ||
+		if r.Invert || r.OriginGroupId != 0 ||
 			strings.TrimSpace(r.RuleSets) != "" ||
 			strings.TrimSpace(r.Ports) != "" ||
 			strings.TrimSpace(r.Network) != "" ||

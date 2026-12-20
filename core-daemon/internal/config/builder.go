@@ -901,13 +901,16 @@ func buildDnsObjectWithTailscaleTags(
 		isRuleMode := settings.EnableDnsRouting && strings.EqualFold(settings.OutboundMode, "RULE")
 		if isRuleMode {
 			for _, r := range rules {
-				if !r.Enabled || isAndroidOnlyPackageRule(r) {
+				// A DNS query may be made by the system resolver on behalf of
+				// multiple processes. Only connection routing has the process
+				// context. A positive DNS matcher also cannot express inversion.
+				// Query transport and port also differ from the connection's.
+				if !r.Enabled || r.Invert || hasProcessMatcher(r) || len(SplitTokens(r.Packages)) > 0 ||
+					len(SplitTokens(r.Ports)) > 0 || len(ruleNetworks(r.Network)) > 0 {
 					continue
 				}
 				isBlock := strings.EqualFold(r.Outbound, "block")
 				isDirect := strings.EqualFold(r.Outbound, "direct")
-				netLow := strings.ToLower(strings.TrimSpace(r.Network))
-				hasPortOrNet := len(SplitTokens(r.Ports)) > 0 || netLow == "tcp" || netLow == "udp"
 
 				var domainRuleSets []string
 				for _, rawTag := range SplitTokens(r.RuleSets) {
@@ -921,30 +924,28 @@ func buildDnsObjectWithTailscaleTags(
 				k := SplitTokens(r.DomainKeywords)
 
 				if isBlock {
-					if !hasPortOrNet {
-						if len(domainRuleSets) > 0 {
-							dnsRules = append(dnsRules, map[string]any{
-								"rule_set": domainRuleSets,
-								"action":   "predefined",
-								"rcode":    "NOERROR",
-							})
+					if len(domainRuleSets) > 0 {
+						dnsRules = append(dnsRules, map[string]any{
+							"rule_set": domainRuleSets,
+							"action":   "predefined",
+							"rcode":    "NOERROR",
+						})
+					}
+					if len(d) > 0 || len(s) > 0 || len(k) > 0 {
+						item := map[string]any{
+							"action": "predefined",
+							"rcode":  "NOERROR",
 						}
-						if len(d) > 0 || len(s) > 0 || len(k) > 0 {
-							item := map[string]any{
-								"action": "predefined",
-								"rcode":  "NOERROR",
-							}
-							if len(d) > 0 {
-								item["domain"] = d
-							}
-							if len(s) > 0 {
-								item["domain_suffix"] = s
-							}
-							if len(k) > 0 {
-								item["domain_keyword"] = k
-							}
-							dnsRules = append(dnsRules, item)
+						if len(d) > 0 {
+							item["domain"] = d
 						}
+						if len(s) > 0 {
+							item["domain_suffix"] = s
+						}
+						if len(k) > 0 {
+							item["domain_keyword"] = k
+						}
+						dnsRules = append(dnsRules, item)
 					}
 					continue
 				}
@@ -957,8 +958,7 @@ func buildDnsObjectWithTailscaleTags(
 				}
 				isUserManualDirect := isDirect &&
 					r.OriginGroupId == 0 &&
-					len(SplitTokens(r.RuleSets)) == 0 &&
-					!hasPortOrNet
+					len(SplitTokens(r.RuleSets)) == 0
 
 				if len(domainRuleSets) > 0 {
 					if !isDirect && suppressHttpsSvcb {
@@ -1287,12 +1287,12 @@ func buildRouteRulesWithDirectResolve(
 	procNames := SplitTokens(r.ProcessNames)
 	procPaths := SplitTokens(r.ProcessPaths)
 	procRegexes := SplitTokens(r.ProcessPathRegexes)
-	netType := strings.ToLower(strings.TrimSpace(r.Network))
+	networks := ruleNetworks(r.Network)
 
 	hasManualDomains := len(domains) > 0 || len(suffixes) > 0 || len(keywords) > 0
 	hasManual := hasManualDomains || len(cidrs) > 0
 	hasRS := len(ruleSets) > 0
-	hasFilters := len(ports) > 0 || len(procNames) > 0 || len(procPaths) > 0 || len(procRegexes) > 0 || netType == "tcp" || netType == "udp"
+	hasFilters := len(ports) > 0 || len(procNames) > 0 || len(procPaths) > 0 || len(procRegexes) > 0 || len(networks) > 0
 	if !hasManual && !hasRS && !hasFilters {
 		return nil
 	}
@@ -1311,15 +1311,25 @@ func buildRouteRulesWithDirectResolve(
 		if len(procRegexes) > 0 {
 			obj["process_path_regex"] = procRegexes
 		}
-		if netType == "tcp" || netType == "udp" {
-			obj["network"] = netType
+		if len(networks) == 1 {
+			obj["network"] = networks[0]
+		} else if len(networks) > 1 {
+			obj["network"] = networks
+		}
+		if r.Invert {
+			obj["invert"] = true
 		}
 	}
 	applyCommon := func(obj map[string]any) {
 		applyFilters(obj)
 		if strings.EqualFold(r.Outbound, "block") {
 			obj["action"] = "reject"
-			obj["no_drop"] = true
+			if !r.AllowDrop {
+				obj["no_drop"] = true
+			}
+			if r.RejectMethod != "" {
+				obj["method"] = r.RejectMethod
+			}
 		} else {
 			obj["action"] = "route"
 			ob := strings.TrimSpace(r.Outbound)
@@ -1415,7 +1425,7 @@ func resolveEffectiveRuleOutbound(rawOutbound string, outboundMap map[string]str
 // ensuring app-specific, process-specific, domain-specific, or IP-specific UDP:443 block rules
 // are never widened into a global QUIC block in GLOBAL mode.
 func isGlobalQuicBlockRule(r model.RoutingRule) bool {
-	return r.Enabled &&
+	return r.Enabled && !r.Invert &&
 		strings.EqualFold(r.Outbound, "block") &&
 		strings.EqualFold(strings.TrimSpace(r.Network), "udp") &&
 		containsToken(SplitTokens(r.Ports), "443") &&
@@ -1424,20 +1434,31 @@ func isGlobalQuicBlockRule(r model.RoutingRule) bool {
 		len(SplitTokens(r.DomainKeywords)) == 0 &&
 		len(SplitTokens(r.IpCidrs)) == 0 &&
 		len(SplitTokens(r.RuleSets)) == 0 &&
-		len(SplitTokens(r.Packages)) == 0 &&
-		len(SplitTokens(r.ProcessNames)) == 0 &&
-		len(SplitTokens(r.ProcessPaths)) == 0 &&
-		len(SplitTokens(r.ProcessPathRegexes)) == 0
+		len(SplitTokens(r.Packages)) == 0 && !hasProcessMatcher(r)
+}
+
+func ruleNetworks(raw string) []string {
+	var networks []string
+	for _, network := range SplitTokens(strings.ToLower(raw)) {
+		switch network {
+		case "tcp", "udp", "icmp":
+			networks = append(networks, network)
+		}
+	}
+	return networks
+}
+
+func hasProcessMatcher(r model.RoutingRule) bool {
+	return len(SplitTokens(r.ProcessNames)) > 0 ||
+		len(SplitTokens(r.ProcessPaths)) > 0 ||
+		len(SplitTokens(r.ProcessPathRegexes)) > 0
 }
 
 // isAndroidOnlyPackageRule reports whether a synced rule constrains Android packages without
 // any desktop process matcher; desktop cannot enforce Android package names, so applying its
 // other fields alone would silently broaden the rule.
 func isAndroidOnlyPackageRule(r model.RoutingRule) bool {
-	return len(SplitTokens(r.Packages)) > 0 &&
-		len(SplitTokens(r.ProcessNames)) == 0 &&
-		len(SplitTokens(r.ProcessPaths)) == 0 &&
-		len(SplitTokens(r.ProcessPathRegexes)) == 0
+	return len(SplitTokens(r.Packages)) > 0 && !hasProcessMatcher(r)
 }
 
 func parsedPortSet(raw string) map[int]struct{} {
@@ -1479,6 +1500,9 @@ func setsIntersect[T comparable](a, b map[T]struct{}) bool {
 // Provably disjoint constraints (mutually exclusive TCP vs UDP, disjoint explicit port sets, or
 // disjoint explicit process-name sets) return false; all other cases conservatively return true.
 func rulesCanOverlap(a, b model.RoutingRule) bool {
+	if a.Invert || b.Invert {
+		return true
+	}
 	netA := strings.ToLower(strings.TrimSpace(a.Network))
 	netB := strings.ToLower(strings.TrimSpace(b.Network))
 	if (netA == "tcp" || netA == "udp") && (netB == "tcp" || netB == "udp") && netA != netB {
@@ -1522,6 +1546,12 @@ func validateRuleSetDependencies(
 		if len(requested) == 0 {
 			continue
 		}
+		// The editor can add a rule set to an imported negated rule. Negating
+		// two separate address branches would invert their union incorrectly.
+		if r.Invert && (len(SplitTokens(r.Domains)) > 0 || len(SplitTokens(r.DomainSuffixes)) > 0 ||
+			len(SplitTokens(r.DomainKeywords)) > 0 || len(SplitTokens(r.IpCidrs)) > 0) {
+			return nil, fmt.Errorf("inverted rule %q cannot combine rule sets and address matchers", r.Name)
+		}
 		var missing []string
 		seenMissing := make(map[string]bool)
 		for _, rawTag := range requested {
@@ -1538,6 +1568,9 @@ func validateRuleSetDependencies(
 		label := strings.TrimSpace(r.Name)
 		if label == "" {
 			label = fmt.Sprintf("#%d", r.ID)
+		}
+		if r.Invert {
+			return nil, fmt.Errorf("missing required rule-set(s) [%s] for inverted rule %q", strings.Join(missing, ", "), label)
 		}
 		ruleOut := resolveEffectiveRuleOutbound(r.Outbound, outboundMap, primaryTag)
 		if !strings.EqualFold(ruleOut, "direct") {

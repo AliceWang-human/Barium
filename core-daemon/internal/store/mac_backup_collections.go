@@ -118,6 +118,31 @@ func indexMacBackup(groups []model.ProxyGroup, profiles []model.ProxyProfile, ru
 		idx.tags[pg.Tag] = true
 		seenPolicyIDs[pg.ID] = true
 	}
+	// Subscription defaults are scoped to the document, never to a same-named
+	// selector or a numeric node ID from another subscription.
+	for _, g := range groups {
+		ref := g.DefaultOutbound
+		if ref == "" {
+			continue
+		}
+		if !strings.EqualFold(g.ImportMode, "FULL_CONFIG") {
+			return nil, errMacBackupRef
+		}
+		switch {
+		case ref == "direct" || ref == "block":
+		case strings.HasPrefix(ref, "pg:"):
+			if !idx.policies[g.ID][strings.TrimPrefix(ref, "pg:")] {
+				return nil, errMacBackupRef
+			}
+		case strings.HasPrefix(ref, "node:"):
+			id, err := strconv.ParseInt(strings.TrimPrefix(ref, "node:"), 10, 64)
+			if err != nil || idx.profiles[id] != g.ID {
+				return nil, errMacBackupRef
+			}
+		default:
+			return nil, errMacBackupRef
+		}
+	}
 	for i := range profiles {
 		p := &profiles[i]
 		if ref := p.Config.DetourRef; ref != "" && !idx.validTarget(ref, p.GroupID, p.ID) {

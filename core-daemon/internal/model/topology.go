@@ -2,6 +2,8 @@ package model
 
 import "github.com/hacrubin/hacbox/core-shared/topology"
 
+type WireGuardPeer = topology.WireGuardPeer
+
 // TopologyConfig gives import validation and runtime compilation the same fields.
 func (c ProxyConfig) TopologyConfig() topology.ProxyConfig {
 	return topology.ProxyConfig{
@@ -93,6 +95,9 @@ func (c ProxyConfig) TopologyConfig() topology.ProxyConfig {
 		WgPreSharedKey:           c.WgPreSharedKey,
 		WgLocalAddresses:         c.WgLocalAddresses,
 		WgReserved:               c.WgReserved,
+		WgAllowedIPs:             c.WgAllowedIPs,
+		WgPersistentKeepalive:    c.WgPersistentKeepalive,
+		WgAdditionalPeers:        c.WgAdditionalPeers,
 		WgMtu:                    c.WgMtu,
 		SsrProtocol:              c.SsrProtocol,
 		SsrProtocolParam:         c.SsrProtocolParam,
@@ -234,6 +239,9 @@ func FromTopologyConfig(c topology.ProxyConfig) ProxyConfig {
 		WgPreSharedKey:           c.WgPreSharedKey,
 		WgLocalAddresses:         c.WgLocalAddresses,
 		WgReserved:               c.WgReserved,
+		WgAllowedIPs:             c.WgAllowedIPs,
+		WgPersistentKeepalive:    c.WgPersistentKeepalive,
+		WgAdditionalPeers:        c.WgAdditionalPeers,
 		WgMtu:                    c.WgMtu,
 		SsrProtocol:              c.SsrProtocol,
 		SsrProtocolParam:         c.SsrProtocolParam,

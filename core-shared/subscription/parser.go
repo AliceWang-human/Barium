@@ -68,17 +68,24 @@ type ParsedPolicyGroup struct {
 
 // ParsedRule represents a compact HacBox-compatible routing rule (contiguous Mihomo lines sharing an outbound merged).
 type ParsedRule struct {
-	Name           string `json:"name"`
-	Enabled        bool   `json:"enabled"`
-	Domains        string `json:"domains,omitempty"`
-	DomainSuffixes string `json:"domainSuffixes,omitempty"`
-	DomainKeywords string `json:"domainKeywords,omitempty"`
-	IpCidrs        string `json:"ipCidrs,omitempty"`
-	Ports          string `json:"ports,omitempty"`
-	Packages       string `json:"packages,omitempty"`
-	Network        string `json:"network,omitempty"`
-	RuleSets       string `json:"ruleSets,omitempty"`
-	Outbound       string `json:"outbound"` // raw target name, resolved to "direct"|"block"|"proxy"|"pg:<tag>"|"node:<id>"
+	Name               string `json:"name"`
+	Enabled            bool   `json:"enabled"`
+	Domains            string `json:"domains,omitempty"`
+	DomainSuffixes     string `json:"domainSuffixes,omitempty"`
+	DomainKeywords     string `json:"domainKeywords,omitempty"`
+	IpCidrs            string `json:"ipCidrs,omitempty"`
+	Ports              string `json:"ports,omitempty"`
+	ProcessNames       string `json:"processNames,omitempty"`
+	ProcessPaths       string `json:"processPaths,omitempty"`
+	ProcessPathRegexes string `json:"processPathRegexes,omitempty"`
+	Invert             bool   `json:"invert,omitempty"`
+	Reject             bool   `json:"reject,omitempty"`
+	AllowDrop          bool   `json:"allowDrop,omitempty"`
+	RejectMethod       string `json:"rejectMethod,omitempty"`
+	Packages           string `json:"packages,omitempty"`
+	Network            string `json:"network,omitempty"`
+	RuleSets           string `json:"ruleSets,omitempty"`
+	Outbound           string `json:"outbound"` // raw target name, resolved to "direct"|"block"|"proxy"|"pg:<tag>"|"node:<id>"
 }
 
 // ParsedRuleAtom is a single parsed Mihomo comma-separated rule line (reused by core-shared/override).
@@ -111,7 +118,7 @@ func (b *ParsedBundle) HasFullConfig() bool {
 	if b == nil {
 		return false
 	}
-	return len(b.PolicyGroups) > 0 || len(b.Rules) > 0 || len(b.Hosts) > 0 || len(b.ProxyProviders) > 0
+	return b.FinalOutbound != "" || len(b.PolicyGroups) > 0 || len(b.Rules) > 0 || len(b.Hosts) > 0 || len(b.ProxyProviders) > 0
 }
 
 // ErrNotFullConfig lets callers try a node list without hiding validation failures.
@@ -120,17 +127,27 @@ var ErrNotFullConfig = errors.New("content is not a full Clash/Mihomo YAML or si
 // ParseFullConfig parses a complete Clash/Mihomo YAML or native sing-box JSON document.
 // Returns (nil, err) if the payload is neither valid sing-box JSON nor structured Clash/Mihomo YAML.
 func ParseFullConfig(raw string) (*ParsedBundle, error) {
+	return parseConfig(raw, false)
+}
+
+// ParseNodesConfig also accepts documents with rules the desktop cannot represent.
+// This is only for explicit nodes-only imports, never a fallback on a policy refresh.
+func ParseNodesConfig(raw string) (*ParsedBundle, error) {
+	return parseConfig(raw, true)
+}
+
+func parseConfig(raw string, nodesOnly bool) (*ParsedBundle, error) {
 	trimmed := DecodeEnvelope(raw)
 	if trimmed == "" {
 		return nil, fmt.Errorf("empty subscription content")
 	}
 	if strings.HasPrefix(trimmed, "{") {
-		if bundle, ok := parseSingBoxJSON(trimmed); ok {
-			return bundle, nil
+		if bundle, ok, err := parseSingBoxJSON(trimmed, nodesOnly); ok || err != nil {
+			return bundle, err
 		}
 	}
-	if bundle, ok := parseClashYAML(trimmed); ok {
-		return bundle, nil
+	if bundle, ok, err := parseClashYAML(trimmed); ok || err != nil {
+		return bundle, err
 	}
 	return nil, ErrNotFullConfig
 }
@@ -347,8 +364,12 @@ func mergeProviderProxiesDetailed(bundle *ParsedBundle, spec ProxyProviderSpec, 
 			effectiveDNS = mergeClashDNSConfig(bundle.dnsCfg, extractClashDNSConfig(map[string]any{"dns": doc.DNS}))
 		}
 		for _, m := range doc.Proxies {
-			if node, ok := parseClashProxyMap(m, effectiveDNS); ok {
-				entries = append(entries, node)
+			node, err := parseClashProxyMap(m, effectiveDNS)
+			if err != nil {
+				return 0, 0, err
+			}
+			if node != nil {
+				entries = append(entries, *node)
 			}
 		}
 	}
@@ -1123,17 +1144,17 @@ func MapBuiltinRuleSetTag(kind, val string) string {
 	return ""
 }
 
-func parseClashYAML(content string) (*ParsedBundle, bool) {
+func parseClashYAML(content string) (*ParsedBundle, bool, error) {
 	var raw map[string]any
 	if err := DecodeClash(content, &raw); err != nil || len(raw) == 0 {
-		return nil, false
+		return nil, false, nil
 	}
 	_, hasProxies := raw["proxies"]
 	_, hasGroups := raw["proxy-groups"]
 	_, hasRules := raw["rules"]
 	_, hasProviders := raw["proxy-providers"]
 	if !hasProxies && !hasGroups && !hasRules && !hasProviders {
-		return nil, false
+		return nil, false, nil
 	}
 
 	bundle := &ParsedBundle{
@@ -1152,8 +1173,11 @@ func parseClashYAML(content string) (*ParsedBundle, bool) {
 			if !ok {
 				continue
 			}
-			p, ok := parseClashProxyMap(m, dnsCfg)
-			if !ok {
+			p, err := parseClashProxyMap(m, dnsCfg)
+			if err != nil {
+				return nil, true, err
+			}
+			if p == nil {
 				if pType := strings.TrimSpace(strVal(m["type"])); pType != "" {
 					bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("skipped invalid %s proxy %q", pType, strings.TrimSpace(strVal(m["name"]))))
 				}
@@ -1166,7 +1190,7 @@ func parseClashYAML(content string) (*ParsedBundle, bool) {
 				p.Name = fmt.Sprintf("%s (%d)", base, idx)
 			}
 			seenNames[p.Name] = true
-			bundle.Proxies = append(bundle.Proxies, p)
+			bundle.Proxies = append(bundle.Proxies, *p)
 		}
 	}
 
@@ -1316,7 +1340,7 @@ func parseClashYAML(content string) (*ParsedBundle, bool) {
 	if len(bundle.Hosts) == 0 {
 		bundle.Hosts = nil
 	}
-	return bundle, true
+	return bundle, true, nil
 }
 
 func compactMihomoRuleAtoms(atoms []ParsedRuleAtom, warnings []string) ([]ParsedRule, []string) {
@@ -1445,22 +1469,22 @@ func compactMihomoRuleAtoms(atoms []ParsedRuleAtom, warnings []string) ([]Parsed
 	return out, warnings
 }
 
-func parseSingBoxJSON(content string) (*ParsedBundle, bool) {
+func parseSingBoxJSON(content string, nodesOnly bool) (*ParsedBundle, bool, error) {
 	var root map[string]any
 	if err := json.Unmarshal([]byte(content), &root); err != nil {
-		return nil, false
+		return nil, false, nil
 	}
 	outbounds, hasOb := root["outbounds"].([]any)
 	endpoints, hasEp := root["endpoints"].([]any)
 	if !hasOb && !hasEp {
-		return nil, false
+		return nil, false, nil
 	}
 	// Reject V2Ray JSON (which uses "protocol" + "settings" instead of sing-box "type").
 	for _, item := range outbounds {
 		if m, ok := item.(map[string]any); ok {
 			if _, hasProto := m["protocol"]; hasProto {
 				if _, hasType := m["type"]; !hasType {
-					return nil, false
+					return nil, false, nil
 				}
 			}
 		}
@@ -1479,11 +1503,15 @@ func parseSingBoxJSON(content string) (*ParsedBundle, bool) {
 		epType := strings.ToLower(strings.TrimSpace(strVal(m["type"])))
 		switch epType {
 		case "wireguard", "amneziawg":
-			if p, ok := parseSingBoxWireGuardEndpoint(m); ok {
+			p, err := ParseSingBoxWireGuardEndpoint(m)
+			if err != nil {
+				return nil, true, err
+			}
+			if p != nil {
 				if strings.TrimSpace(p.Config.SourceName) == "" {
 					p.Config.SourceName = p.Name
 				}
-				bundle.Proxies = append(bundle.Proxies, p)
+				bundle.Proxies = append(bundle.Proxies, *p)
 			} else {
 				bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("skipped invalid %s endpoint %q", epType, strings.TrimSpace(strVal(m["tag"]))))
 			}
@@ -1543,44 +1571,26 @@ func parseSingBoxJSON(content string) (*ParsedBundle, bool) {
 		}
 	}
 
+	// Routing-only skeletons are not subscriptions. Let the caller retry
+	// another User-Agent before validating references to placeholder nodes.
+	if len(bundle.Proxies) == 0 {
+		return nil, false, nil
+	}
+
 	if route, ok := root["route"].(map[string]any); ok {
 		bundle.FinalOutbound = strings.TrimSpace(strVal(route["final"]))
-		if rules, ok := route["rules"].([]any); ok {
-			for i, item := range rules {
-				rm, ok := item.(map[string]any)
-				if !ok {
-					continue
-				}
-				action := strings.ToLower(strings.TrimSpace(strVal(rm["action"])))
-				if action == "sniff" || action == "hijack-dns" || action == "resolve" {
-					continue
-				}
-				ob := strings.TrimSpace(strVal(rm["outbound"]))
-				if action == "reject" {
-					ob = "REJECT"
-				}
-				if ob == "" {
-					continue
-				}
-				pr := ParsedRule{
-					Name:           fmt.Sprintf("%s #%d", ob, i+1),
-					Enabled:        true,
-					Domains:        strings.Join(anyToStringSlice(rm["domain"]), ","),
-					DomainSuffixes: strings.Join(anyToStringSlice(rm["domain_suffix"]), ","),
-					DomainKeywords: strings.Join(anyToStringSlice(rm["domain_keyword"]), ","),
-					IpCidrs:        strings.Join(anyToStringSlice(rm["ip_cidr"]), ","),
-					Ports:          strings.Join(anyToStringSlice(rm["port"]), ","),
-					Packages:       strings.Join(append(anyToStringSlice(rm["package_name"]), anyToStringSlice(rm["process_name"])...), ","),
-					Network:        strings.ToLower(strVal(rm["network"])),
-					RuleSets:       strings.Join(anyToStringSlice(rm["rule_set"]), ","),
-					Outbound:       ob,
-				}
-				if pr.Domains == "" && pr.DomainSuffixes == "" && pr.DomainKeywords == "" &&
-					pr.IpCidrs == "" && pr.Ports == "" && pr.Packages == "" && pr.RuleSets == "" && pr.Network == "" {
-					continue
-				}
-				bundle.Rules = append(bundle.Rules, pr)
+		if err := parseSingBoxRules(bundle, route["rules"]); err != nil {
+			if !nodesOnly {
+				return nil, true, err
 			}
+			bundle.Rules = nil
+			bundle.Warnings = append(bundle.Warnings, err.Error())
+		}
+	}
+
+	if !nodesOnly {
+		if err := resolveSingBoxTargets(bundle, outbounds, endpoints); err != nil {
+			return nil, true, err
 		}
 	}
 
@@ -1610,8 +1620,7 @@ func parseSingBoxJSON(content string) (*ParsedBundle, bool) {
 	if len(bundle.Hosts) == 0 {
 		bundle.Hosts = nil
 	}
-	// Reject routing-only sing-box skeletons with zero proxy nodes/endpoints so UA fallback can fetch real nodes.
-	return bundle, len(bundle.Proxies) > 0
+	return bundle, true, nil
 }
 
 // Clash's "network" describes the transport. Only an explicit udp: false
@@ -1631,8 +1640,11 @@ func SingBoxTCPOnly(value any) bool {
 	return strings.EqualFold(strings.TrimSpace(strVal(value)), "tcp")
 }
 
-func parseClashProxyMap(m map[string]any, dnsCfg ClashDNSConfig) (ParsedProxy, bool) {
+func parseClashProxyMap(m map[string]any, dnsCfg ClashDNSConfig) (*ParsedProxy, error) {
 	t := strings.ToLower(strings.TrimSpace(strVal(m["type"])))
+	if t == "wireguard" {
+		return ParseClashWireGuard(m, dnsCfg)
+	}
 	name := strings.TrimSpace(strVal(m["name"]))
 	server := strings.TrimSpace(strVal(m["server"]))
 	port := intVal(m["port"], 0)
@@ -1640,7 +1652,7 @@ func parseClashProxyMap(m map[string]any, dnsCfg ClashDNSConfig) (ParsedProxy, b
 		port = parseFirstPort(firstNonEmpty(strVal(m["ports"]), strVal(m["port-range"])))
 	}
 	if name == "" || server == "" || port <= 0 {
-		return ParsedProxy{}, false
+		return nil, nil
 	}
 
 	cfg := topology.ProxyConfig{
@@ -1789,33 +1801,6 @@ func parseClashProxyMap(m map[string]any, dnsCfg ClashDNSConfig) (ParsedProxy, b
 			cfg.TransportHost = strVal(obfsOpts["host"])
 		}
 		cfg.SnellMode = strVal(m["mode"])
-	case "wireguard":
-		cfg.Protocol = "WIREGUARD"
-		cfg.WgPrivateKey = strVal(m["private-key"])
-		awgOpts, awgOK := AmneziaOptionsStrict(m["amnezia-wg-option"])
-		if !awgOK {
-			return ParsedProxy{}, false
-		}
-		cfg.WgAmnezia = awgOpts
-		cfg.WgPeerPublicKey = strVal(m["public-key"])
-		cfg.WgPreSharedKey = strVal(m["pre-shared-key"])
-		cfg.WgMtu = intVal(m["mtu"], 1280)
-		var addrs []string
-		if ip := strVal(m["ip"]); ip != "" {
-			if !strings.Contains(ip, "/") {
-				ip += "/32"
-			}
-			addrs = append(addrs, ip)
-		}
-		if ipv6 := strVal(m["ipv6"]); ipv6 != "" {
-			if !strings.Contains(ipv6, "/") {
-				ipv6 += "/128"
-			}
-			addrs = append(addrs, ipv6)
-		}
-		if len(addrs) > 0 {
-			cfg.WgLocalAddresses = addrs
-		}
 	case "naive":
 		cfg.Protocol = "NAIVE"
 		cfg.Username = strVal(m["username"])
@@ -1906,7 +1891,7 @@ func parseClashProxyMap(m map[string]any, dnsCfg ClashDNSConfig) (ParsedProxy, b
 		cfg.TlsEnabled = boolVal(m["tls"])
 		cfg.Sni = firstNonEmpty(strVal(m["sni"]), strVal(m["servername"]))
 	default:
-		return ParsedProxy{}, false
+		return nil, nil
 	}
 
 	if smux, ok := m["smux"].(map[string]any); ok && boolVal(smux["enabled"]) {
@@ -1923,11 +1908,11 @@ func parseClashProxyMap(m map[string]any, dnsCfg ClashDNSConfig) (ParsedProxy, b
 		cfg.EchQueryServerName = strVal(echOpts["query-server-name"])
 	}
 	cfg.ServerDns, cfg.ServerDnsFallbacks = dnsCfg.Resolvers(cfg.Server)
-	return ParsedProxy{
+	return &ParsedProxy{
 		Name:            name,
 		Config:          cfg,
 		DialerProxyName: dialerProxy,
-	}, true
+	}, nil
 }
 
 // AmneziaOptionsStrict parses AmneziaWG options, preserving ranges and packet templates as strings.
@@ -2049,47 +2034,6 @@ func ParseOpenConnect(ep map[string]any) (ParsedProxy, bool) {
 			OcCa:          strings.Join(anyToStringSlice(tls["certificate_authority"]), "\n"),
 			OcCertificate: strings.Join(anyToStringSlice(tls["client_certificate"]), "\n"),
 			OcKey:         strings.Join(anyToStringSlice(tls["client_key"]), "\n"),
-		},
-	}, true
-}
-
-func parseSingBoxWireGuardEndpoint(ep map[string]any) (ParsedProxy, bool) {
-	priv := strVal(ep["private_key"])
-	peers, _ := ep["peers"].([]any)
-	if priv == "" || len(peers) == 0 {
-		return ParsedProxy{}, false
-	}
-	peer, _ := peers[0].(map[string]any)
-	if peer == nil {
-		return ParsedProxy{}, false
-	}
-	server := strVal(peer["address"])
-	port := intVal(peer["port"], 51820)
-	if server == "" {
-		return ParsedProxy{}, false
-	}
-	addrs := anyToStringSlice(ep["address"])
-	if len(addrs) == 0 {
-		addrs = []string{"10.0.0.2/32"}
-	}
-	awgOpts, awgOK := AmneziaOptionsStrict(ep["amnezia"])
-	if !awgOK {
-		return ParsedProxy{}, false
-	}
-	tag := firstNonEmpty(strVal(ep["tag"]), fmt.Sprintf("WG %s:%d", server, port))
-	return ParsedProxy{
-		Name:            tag,
-		DialerProxyName: strings.TrimSpace(strVal(ep["detour"])),
-		Config: topology.ProxyConfig{
-			Protocol:         "WIREGUARD",
-			Server:           server,
-			ServerPort:       port,
-			WgPrivateKey:     priv,
-			WgAmnezia:        awgOpts,
-			WgPeerPublicKey:  strVal(peer["public_key"]),
-			WgPreSharedKey:   strVal(peer["pre_shared_key"]),
-			WgLocalAddresses: addrs,
-			WgMtu:            intVal(ep["mtu"], 1280),
 		},
 	}, true
 }

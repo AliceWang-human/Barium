@@ -282,7 +282,7 @@ func openWithItem(dir string, item keychain.Item, edition string) (*Store, error
 
 func decodeState(out *persistedData, raw []byte) error {
 	out.Settings.AutoCheckUpdate = true
-	if json.Unmarshal(raw, out) != nil || out.Version != 1 {
+	if decodePersistedData(raw, out) != nil || out.Version != 1 {
 		return errStateInvalid
 	}
 	return nil

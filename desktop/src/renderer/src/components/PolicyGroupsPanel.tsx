@@ -12,6 +12,7 @@ import {
   PrismSwitch,
   PrismTextField
 } from '@/prism/PrismKit'
+import { missingPolicyNodes } from '@shared/mac-backup'
 import type { OutboundGroupSnapshot, PolicyGroup, ProxyGroup, ProxyProfile, RoutingRule } from '@shared/types'
 
 export const DEFAULT_INFO_EXCLUDE_REGEX =
@@ -835,6 +836,7 @@ export const PolicyGroupEditorDialog: React.FC<{
       return
     }
     const copy = structuredClone(initial)
+    copy.memberRefs = (copy.memberRefs || []).map(ref => ref.replace(/^node_(\d+)$/, 'node:$1'))
     if (!copy.id && !copy.excludeRegex) {
       copy.excludeRegex = DEFAULT_INFO_EXCLUDE_REGEX
     }
@@ -873,10 +875,12 @@ export const PolicyGroupEditorDialog: React.FC<{
 
   if (!form) return null
 
+  const missing = missingPolicyNodes(form, new Set(profiles.map(p => p.id)))
   const toggleRef = (ref: string) => {
     const cur = form.memberRefs || []
     setForm({
       ...form,
+      selected: cur.includes(ref) && form.selected?.replace(/^node_/, 'node:') === ref ? '' : form.selected,
       memberRefs: cur.includes(ref) ? cur.filter((x) => x !== ref) : [...cur, ref]
     })
   }
@@ -886,7 +890,8 @@ export const PolicyGroupEditorDialog: React.FC<{
   const otherGroups = allPolicyGroups.filter((g) => g.id !== form.id && g.tag !== form.tag)
   const nodeQuery = nodeFilter.trim().toLowerCase()
   const matchingProfiles = nodePickerOpen
-    ? profiles.filter((p) => p.protocol !== 'CUSTOM' && (!nodeQuery || p.name.toLowerCase().includes(nodeQuery)))
+    ? profiles.filter((p) => (p.protocol !== 'CUSTOM' || form.memberRefs?.includes(`node:${p.id}`)) &&
+        (!nodeQuery || p.name.toLowerCase().includes(nodeQuery)))
     : []
   const pinnedNodeCount = (form.memberRefs || []).filter((r) => r.startsWith('node:')).length
 
@@ -988,7 +993,25 @@ export const PolicyGroupEditorDialog: React.FC<{
               ))}
             </div>
           )}
-          {sourceMode === 'manual' && (
+          {missing.length > 0 && (
+            <div className="text-[12px] break-words">
+              <p>{isEnglish ? 'Missing nodes' : '失效节点'} · {missing.join(', ')}</p>
+              <button type="button" className="cursor-pointer underline" onClick={() => setForm({
+                ...form,
+                memberRefs: (form.memberRefs || []).filter(ref => !missing.includes(ref)),
+                selected: missing.includes(form.selected) ? '' : form.selected
+              })}>
+                {isEnglish ? 'Remove these references' : '解除这些引用'}
+              </button>
+            </div>
+          )}
+          {/^node[:_]\d+$/.test(form.selected) && !missing.includes(form.selected) && (
+            <button type="button" className="text-[12px] cursor-pointer underline"
+              onClick={() => setForm({ ...form, selected: '' })}>
+              {isEnglish ? 'Clear saved node selection' : '清除已记住的节点选择'}
+            </button>
+          )}
+          {(sourceMode === 'manual' || pinnedNodeCount > 0) && (
             <button
               type="button"
               onClick={() => {

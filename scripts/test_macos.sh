@@ -26,9 +26,17 @@ FENCE
 chmod 700 "$scratch/fence"
 tags=with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_openvpn,with_openconnect,with_tailscale
 cases='^Test(Mac.*|PerAppScopeInBothRuntimeBuilders|StoreSaveProfileAndRuleRollbackOnWriteFailure|StoreChainRemapDoesNotMutateHeldSnapshotOrRollbackCopy|EnvelopeEncryptDecryptAndCrossPlatformMerge|WebDAVRoundTrip|LegacyNullSnapshotProjectsTargetModeList|MergeSettingsClearsExplicitEmptyPerAppListsAndProjectsMode|ImportBackupMixedPortConflictPreservesControllerSecret|LabDefaultAndImportedDeviceSettings|EffectiveSysProxyBypassIsolatesActiveProfile|SystemProxyToggleRollsBackOnDriverFailure|CombinedPerAppModeAndListUpdateSurvivesCloudSync|RefreshSkipsCoreReloadWhenEffectiveConfigUnchanged|RefreshPreservesExistingNodesWhenProxyProviderReturns503|RefreshDiscardsStaleResponseWhenGroupEditedMidFlight|PolicySelectionBackgroundRefresh|RefreshRetainsNodeTraffic|SubscriptionTrafficWaitsForCommit|InvalidOnlyRefreshRejectedAndPreservesWorkingNodes|YAMLRefreshZeroValidNodesPreservesExisting|ProviderEmptyNodesRefreshPreservesExisting|PartialProviderFailurePreservesScopedGroupAndOldNodes)$'
+cases="$cases|"'^Test(BackgroundHandoff.*|BackgroundShutdownOwnership|DegradedController.*|WireGuard.*|AmneziaWireGuardImport|SingBoxRoute.*|ImportedSingBoxRulesMatchOriginalConditions|RefreshPreservesSingBoxRuleScope|ProcessRulesNeverBecomeGlobalDNSPolicy|InvertedRules.*|SingBox1146DesktopConfigsAndPerAppRules|TailscaleSingBoxEngineValidation)$'
+(
+  cd core-shared
+  echo "=== shared subscription rules and controller ==="
+  go test -mod=readonly -trimpath -timeout=90s -exec "$scratch/fence" -count=3 -shuffle=on -tags "$tags" -v \
+    -run '^Test(SingBoxRoute|SuppressedController)' ./subscription ./controller
+  go vet -mod=readonly -tags "$tags" ./subscription ./controller ./topology ./override
+)
 (
   cd core-daemon
-  packages=(./internal/keychain ./internal/rpc ./internal/sysproxy ./internal/model ./internal/config ./internal/appbundle ./internal/engine ./internal/elevate ./internal/store ./internal/cloudsync ./cmd/hacbox-core)
+  packages=(./internal/parser ./internal/keychain ./internal/rpc ./internal/sysproxy ./internal/model ./internal/config ./internal/appbundle ./internal/engine ./internal/elevate ./internal/store ./internal/cloudsync ./cmd/hacbox-core)
   echo "=== minimal helper ==="
   go test -mod=readonly -trimpath -timeout=60s -exec "$scratch/fence" -count=3 -shuffle=on -v \
     -tags mac_release,mac_network_helper ./cmd/boreal-network
@@ -49,6 +57,7 @@ cases='^Test(Mac.*|PerAppScopeInBothRuntimeBuilders|StoreSaveProfileAndRuleRollb
   for run in 1 2 3; do
     echo "=== desktop $run ==="
     npm --offline run typecheck
+    node scripts/test-background.cjs
     node --test --test-reporter=tap scripts/test-{barium-update,mac-update-ui,release-notes,mac-disclaimer,mac-window-security,core-client,lightweight,lightweight-main,mac-lab,mac-backup,mac-local-port,mac-helper-ui,mac-sidebar,mac-per-app,mac-guide,mac-locales,mac-visibility,sysproxy,updater,local-tools}.cjs ../scripts/test_update_feed.mjs
   done
 )

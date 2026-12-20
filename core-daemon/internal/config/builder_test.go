@@ -3,6 +3,7 @@ package config_test
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -17,6 +18,22 @@ import (
 	"github.com/hacrubin/hacbox/core-daemon/internal/parser"
 	"github.com/hacrubin/hacbox/core-daemon/internal/store"
 )
+
+// Use the same local network policy as the daemon, including Lab's explicit
+// rejection of TUN requests. Checking with the switch always off masks this.
+func checkDesktopConfig(t *testing.T, eng *engine.Engine, raw string, st model.AppSettings) {
+	t.Helper()
+	err := eng.CheckConfigWithNetworkMode(raw, st.ExternalController, st.TunEnabled)
+	if policy := model.DesktopNetwork(); st.TunEnabled && policy != nil && !policy.TUN {
+		if !errors.Is(err, model.ErrLabTUN) {
+			t.Fatalf("expected Lab to reject TUN, got %v", err)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("sing-box CheckConfig rejected config: %v", err)
+	}
+}
 
 func TestSingBox1146DesktopConfigsAndPerAppRules(t *testing.T) {
 	tmpDir := t.TempDir()
@@ -119,13 +136,12 @@ func TestSingBox1146DesktopConfigsAndPerAppRules(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			cfgJson, err := config.BuildRuntimeConfig(tc.cfg, tc.settings(), rules, rsPaths, os.Args[0])
+			st := tc.settings()
+			cfgJson, err := config.BuildRuntimeConfig(tc.cfg, st, rules, rsPaths, os.Args[0])
 			if err != nil {
 				t.Fatalf("BuildRuntimeConfig error: %v", err)
 			}
-			if err := eng.CheckConfig(cfgJson); err != nil {
-				t.Fatalf("sing-box CheckConfig rejected config:\n%v\nConfig:\n%s", err, cfgJson)
-			}
+			checkDesktopConfig(t, eng, cfgJson, st)
 		})
 	}
 }

@@ -333,7 +333,7 @@ func (s Settings) Validate(mixedPort int) error {
 }
 
 // Apply after overrides. User-disabled switches leave custom JSON untouched,
-// whereas runtime fault degradation (SuppressCustom) removes the taken-over
+// whereas fault degradation (SuppressCustom) removes the taken-over
 // custom listener so an override API cannot silently resurrect on bind failure.
 // The native API is a service, independent of experimental.clash_api.
 func (s Settings) Apply(opts *option.Options) error {
@@ -616,6 +616,9 @@ func IsTCPPortHeldBySameKind(runningCfg string, activeCtrl Settings, host string
 		if activeCtrl.Enabled {
 			return activeCtrl.Port == port && listenAddrOverlaps(activeCtrl.EffectiveHost(), true, targetHost, true)
 		}
+		if activeCtrl.SuppressCustom {
+			return false
+		}
 		doc, ok := parseListenerDoc(runningCfg)
 		if !ok {
 			return false
@@ -625,6 +628,9 @@ func IsTCPPortHeldBySameKind(runningCfg string, activeCtrl Settings, host string
 	}
 	if activeCtrl.Native.Enabled && activeCtrl.Native.Port == port {
 		return listenAddrOverlapsLoopbackV4(targetHost, true)
+	}
+	if activeCtrl.Native.SuppressCustom && activeCtrl.Native.Port == port {
+		return false
 	}
 	return ConfigDeclaresNativePort(runningCfg, port)
 }
@@ -789,7 +795,7 @@ func CheckEffectiveConflicts(configJSON string, external Settings) error {
 			emptyMeansLoopbk: true,
 			port:             external.Port,
 		})
-	} else if host, port, hasClash := clashListenerFromDoc(doc); hasClash {
+	} else if host, port, hasClash := clashListenerFromDoc(doc); hasClash && !external.SuppressCustom {
 		listeners = append(listeners, tcpListener{
 			kind:             "clash",
 			managed:          false,
@@ -812,7 +818,7 @@ func CheckEffectiveConflicts(configJSON string, external Settings) error {
 		if svc.ListenPort <= 0 || svc.ListenPort > 65535 {
 			continue
 		}
-		if external.Native.Enabled &&
+		if (external.Native.Enabled || external.Native.SuppressCustom) &&
 			!replacedNative &&
 			strings.EqualFold(svc.Type, C.TypeAPI) &&
 			svc.ListenPort == external.Native.Port &&

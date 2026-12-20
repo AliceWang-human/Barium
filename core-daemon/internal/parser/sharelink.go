@@ -8,6 +8,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -228,12 +229,38 @@ func parseWireGuard(line string) (*ParsedProxy, bool) {
 	}
 	var reserved []int
 	for _, tok := range splitCSV(q.Get("reserved")) {
-		if n, err := strconv.Atoi(tok); err == nil {
-			reserved = append(reserved, n)
+		n, err := strconv.ParseUint(tok, 10, 8)
+		if err != nil {
+			return nil, false
 		}
+		reserved = append(reserved, int(n))
+	}
+	if len(reserved) != 0 && len(reserved) != 3 {
+		return nil, false
 	}
 	cfg := model.DefaultProxyConfig()
 	cfg.Protocol = model.ProtocolWireGuard
+	for _, key := range []string{"allowedips", "allowed_ips", "allowed-ips"} {
+		for _, raw := range q[key] {
+			ranges := splitCSV(raw)
+			if len(ranges) == 0 {
+				return nil, false
+			}
+			for _, cidr := range ranges {
+				if _, err := netip.ParsePrefix(cidr); err != nil {
+					return nil, false
+				}
+				cfg.WgAllowedIPs = append(cfg.WgAllowedIPs, cidr)
+			}
+		}
+	}
+	if value := firstNonEmpty(q.Get("keepalive"), q.Get("persistentkeepalive"), q.Get("persistent_keepalive_interval")); value != "" {
+		interval, err := strconv.ParseUint(value, 10, 16)
+		if err != nil {
+			return nil, false
+		}
+		cfg.WgPersistentKeepalive = uint16(interval)
+	}
 	cfg.Server = u.Hostname()
 	cfg.ServerPort = port
 	cfg.WgPrivateKey = priv
@@ -1997,6 +2024,9 @@ func normalizeConfigForRoundTrip(c model.ProxyConfig) model.ProxyConfig {
 		out.WgPreSharedKey = ""
 		out.WgLocalAddresses = nil
 		out.WgReserved = nil
+		out.WgAllowedIPs = nil
+		out.WgPersistentKeepalive = 0
+		out.WgAdditionalPeers = nil
 		out.WgMtu = 0
 		out.WgAmnezia = nil
 	}
@@ -2441,7 +2471,19 @@ func exportShareLinkRaw(name string, c model.ProxyConfig) string {
 		}
 		return fmt.Sprintf("tuic://%s:%s@%s?%s%s", url.PathEscape(c.UUID), url.PathEscape(c.Password), hostPort, q.Encode(), frag)
 	case model.ProtocolWireGuard:
+		if len(c.WgAdditionalPeers) > 0 {
+			return "" // A single-peer URI cannot represent this tunnel.
+		}
 		q := url.Values{}
+		if len(c.WgAllowedIPs) > 0 {
+			q.Set("allowedips", strings.Join(c.WgAllowedIPs, ","))
+		}
+		if c.WgPersistentKeepalive > 0 {
+			q.Set("keepalive", strconv.Itoa(int(c.WgPersistentKeepalive)))
+		}
+		if len(c.WgReserved) == 3 {
+			q.Set("reserved", fmt.Sprintf("%d,%d,%d", c.WgReserved[0], c.WgReserved[1], c.WgReserved[2]))
+		}
 		if len(c.WgAmnezia) > 0 {
 			raw, _ := json.Marshal(c.WgAmnezia)
 			q.Set("amnezia", string(raw))

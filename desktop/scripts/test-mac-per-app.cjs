@@ -471,3 +471,34 @@ test('connection close failures are visible, refresh the list and do not discard
   assert.equal(get().connections.length, 1)
   assert.doesNotMatch(JSON.stringify(get().toasts), /private/)
 })
+
+test('routing editor keeps final-only subscriptions scoped and preserves imported process conditions on save', async () => {
+  const f = screen()
+  f.globals.structuredClone = structuredClone
+  Object.assign(f.state.settings, { policyGroupsEnabled: true, selectedGroupId: 8 })
+  f.state.groups = [{ id: 8, importMode: 'FULL_CONFIG', defaultOutbound: 'block' }]
+  f.state.rules = [{ id: 1, name: 'Global', enabled: true, outbound: 'direct', domains: 'global.example' }]
+  f.state.ruleSetEntries = []
+  f.state.loadRuleSets = () => {}
+  const saved = []
+  f.state.saveRule = async rule => saved.push(structuredClone(rule))
+  const page = f.render('RoutingPage')
+  assert.equal(page.some(n => n.glyph === 'Reset' || n.children === 'Global'), false)
+  page.find(n => n.glyph === 'Add').onClick()
+  f.render()
+  await f.find('form').onSubmit({ preventDefault() {} })
+  assert.equal(saved[0].originGroupId, 8)
+
+  const scoped = {
+    ...saved[0], id: 2, name: 'Editor', domains: 'docs.example', network: 'tcp,udp',
+    processPaths: app.execPath, invert: true, outbound: 'block', rejectMethod: 'drop', allowDrop: true
+  }
+  f.state.rules.push(scoped)
+  f.render().find(n => n.tag === 'button' && n['aria-label'] === '编辑').onClick()
+  const editor = f.render()
+  assert.ok(editor.some(n => n.tag === 'PrismTextField' && n.value === app.execPath))
+  assert.ok(editor.some(n => n.role === 'note' && n.children.includes('取反')))
+  assert.equal(f.byTab('tcp,udp').value, 'tcp,udp')
+  await f.find('form').onSubmit({ preventDefault() {} })
+  assert.deepEqual(saved[1], scoped)
+})

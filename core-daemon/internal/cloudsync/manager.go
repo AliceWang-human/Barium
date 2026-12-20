@@ -120,7 +120,7 @@ func BuildPayload(
 		Platform:      plat,
 		Groups:        append([]model.ProxyGroup(nil), groups...),
 		Profiles:      append([]model.ProxyProfile(nil), profiles...),
-		Rules:         append([]model.RoutingRule(nil), rules...),
+		Rules:         append([]model.RoutingRule{}, rules...),
 		PolicyGroups:  pgs,
 		SharedSettings: SharedSettings{
 			OutboundMode:           settings.OutboundMode,

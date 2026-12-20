@@ -28,7 +28,7 @@ vm.runInNewContext(ts.transpile(source, {
   esModuleInterop: true
 }), sandbox)
 const { CoreClient } = sandbox.exports
-const dir = path.join(root, process.platform === 'darwin' ? 'Boreal Lab' : 'HacBox')
+const dir = path.join(root, process.platform === 'darwin' ? require('../src/shared/mac-lab.json').dataName : 'HacBox')
 const file = path.join(dir, 'background-endpoint.json')
 
 async function check(mode) {
@@ -95,8 +95,18 @@ async function check(mode) {
     } else {
       await client.connect()
       await client.call(mode)
-      await Promise.all([client.reconnect(), client.connect()])
-      assert.deepEqual(calls, ['auth', mode, 'core/exitBackground', 'spawn'])
+      const results = await Promise.all([client.reconnect(), client.connect()])
+      if (process.platform === 'darwin') {
+        // Installing or removing the Mac network helper keeps the user core.
+        assert.deepEqual(calls, ['auth', mode, 'auth'])
+        assert.ok(results.every(result => result.mode === 'service'))
+        assert.ok(fs.existsSync(file))
+        await client.shutdown()
+        assert.deepEqual(calls, ['auth', mode, 'auth', 'core/exitBackground'])
+        assert.ok(!fs.existsSync(file))
+      } else {
+        assert.deepEqual(calls, ['auth', mode, 'core/exitBackground', 'spawn'])
+      }
     }
   } finally {
     await client.shutdown()

@@ -21,7 +21,7 @@ import {
   TinyTagPill
 } from '@/prism/PrismKit'
 import { useAppStore } from '@/store/useAppStore'
-import type { RoutingProfile, RoutingRule } from '@shared/types'
+import { subscriptionRules, type RoutingProfile, type RoutingRule } from '@shared/types'
 
 function emptyRule(orderIndex: number, profileId = 'default'): RoutingRule {
   return {
@@ -101,15 +101,15 @@ export const RoutingPage: React.FC<{ embedded?: boolean }> = ({ embedded = false
     const targetId = viewedProfileId || effectiveDefaultProfileId
     return effectiveProfiles.find((p) => p.id === targetId) || effectiveProfiles[0]
   }, [effectiveProfiles, viewedProfileId, effectiveDefaultProfileId])
-  const isFullSubOwned = Boolean(
-    isFullSub && activeGroup && allRules.some((r) => (r.originGroupId || 0) === activeGroup.id)
+  const ownedRules = useMemo(
+    () => policyMode ? subscriptionRules(activeGroup, allRules) : null,
+    [policyMode, activeGroup, allRules]
   )
+  const isFullSubOwned = ownedRules !== null
   const rules = useMemo(() => {
-    if (isFullSubOwned && activeGroup) {
-      return allRules.filter((r) => (r.originGroupId || 0) === activeGroup.id)
-    }
+    if (ownedRules) return ownedRules
     return allRules.filter((r) => (r.originGroupId || 0) === 0 && (r.profileId || 'default') === currentProfile.id)
-  }, [allRules, isFullSubOwned, activeGroup, currentProfile.id])
+  }, [allRules, ownedRules, currentProfile.id])
   const ruleCountByProfile = useMemo(() => {
     const counts: Record<string, number> = {}
     for (const r of allRules) {
@@ -407,10 +407,19 @@ export const RoutingPage: React.FC<{ embedded?: boolean }> = ({ embedded = false
           </div>
         </PrismCard>
       )}
+      {isFullSubOwned && activeGroup?.defaultOutbound && (
+        <PrismCard padding="px-5 py-3" radius={22} className="mb-3.5">
+          <div className="flex items-center gap-2 text-[14px]">
+            <span>{strings.routingProfileDefaultOutbound}</span>
+            <span className="truncate">{outboundBadgeMeta(activeGroup.defaultOutbound).label}</span>
+          </div>
+        </PrismCard>
+      )}
       <PrismFluidGrid minItemWidth={440} maxCols={2} gap={12}>
         {rules.map((r) => {
           const badge = outboundBadgeMeta(r.outbound)
           const summaries = [
+            r.invert && 'invert: true',
             r.ruleSets && `rule_set: ${r.ruleSets}`,
             r.domainSuffixes && `suffix: ${r.domainSuffixes}`,
             r.domains && `domain: ${r.domains}`,
@@ -419,6 +428,7 @@ export const RoutingPage: React.FC<{ embedded?: boolean }> = ({ embedded = false
             r.ports && `port: ${r.ports}`,
             r.network && `net: ${r.network.toUpperCase()}`,
             r.processNames && `process: ${r.processNames}`,
+            r.processPaths && `process_path: ${r.processPaths}`,
             r.processPathRegexes && `proc_regex: ${r.processPathRegexes}`
           ].filter(Boolean)
 
@@ -666,7 +676,10 @@ export const RoutingPage: React.FC<{ embedded?: boolean }> = ({ embedded = false
                 options={[
                   { value: '', label: strings.ruleNetworkAny },
                   { value: 'tcp', label: 'TCP' },
-                  { value: 'udp', label: 'UDP' }
+                  { value: 'udp', label: 'UDP' },
+                  ...(!['', 'tcp', 'udp'].includes(editing.network)
+                    ? [{ value: editing.network, label: editing.network.toUpperCase() }]
+                    : [])
                 ]}
                 onChange={(v) => setEditing({ ...editing, network: v })}
               />
@@ -722,6 +735,18 @@ export const RoutingPage: React.FC<{ embedded?: boolean }> = ({ embedded = false
               )}
             </div>
 
+            {editing.invert && (
+              <div className="text-[13px] font-medium" role="note">
+                {isEn ? 'This rule applies when the combined conditions do not match.' : '此规则已取反，在组合条件不匹配时生效。'}
+              </div>
+            )}
+            <PrismTextField
+              label={isEn ? 'Process path' : '进程路径'}
+              mono
+              value={editing.processPaths}
+              onChange={(v) => setEditing({ ...editing, processPaths: v })}
+              placeholder="/Applications/Example.app/Contents/MacOS/Example"
+            />
             <PrismTextField
               label={strings.ruleProcessRegexLabel}
               mono
@@ -760,6 +785,7 @@ export const RoutingPage: React.FC<{ embedded?: boolean }> = ({ embedded = false
         {pendingDelete && (() => {
           const badge = outboundBadgeMeta(pendingDelete.outbound)
           const summaries = [
+            pendingDelete.invert && 'invert: true',
             pendingDelete.ruleSets && `rule_set: ${pendingDelete.ruleSets}`,
             pendingDelete.domainSuffixes && `suffix: ${pendingDelete.domainSuffixes}`,
             pendingDelete.domains && `domain: ${pendingDelete.domains}`,
@@ -768,6 +794,7 @@ export const RoutingPage: React.FC<{ embedded?: boolean }> = ({ embedded = false
             pendingDelete.ports && `port: ${pendingDelete.ports}`,
             pendingDelete.network && `net: ${pendingDelete.network.toUpperCase()}`,
             pendingDelete.processNames && `process: ${pendingDelete.processNames}`,
+            pendingDelete.processPaths && `process_path: ${pendingDelete.processPaths}`,
             pendingDelete.processPathRegexes && `proc_regex: ${pendingDelete.processPathRegexes}`
           ].filter(Boolean)
           return (

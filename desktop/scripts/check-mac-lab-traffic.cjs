@@ -169,6 +169,15 @@ async function main() {
       await close(server)
     }
 
+    if (release) {
+      // A fresh Release preselects system proxy. Keep this loopback test
+      // independent of any installed helper or machine-wide proxy settings.
+      const fresh = await rpc('state/get')
+      assert.equal(fresh.status.state, 'STOPPED')
+      assert.equal(fresh.settings.systemProxyEnabled, true)
+      assert(!fresh.status.systemProxyActive && !fresh.status.tunActive && !fresh.status.proxyRecoveryPending)
+      await update({ systemProxyEnabled: false })
+    }
     await expectState('STOPPED', lab.defaultMixedPort)
     if (perAppBuild) {
       assert.equal((await rpc('state/get')).status.macNetwork.perApp, release)

@@ -139,14 +139,25 @@ func FetchSubscriptionForGroup(
 			return nil, fmt.Errorf("subscription exceeds the size limit")
 		}
 		rawBody := subscription.DecodeEnvelope(string(bodyBytes))
-		if requirePolicies && !subscription.HasPolicies(rawBody) {
-			lastErr = fmt.Errorf("subscription returned nodes without policies; existing configuration preserved")
-			continue
+		if requirePolicies {
+			bundle, err := subscription.ParseFullConfig(rawBody)
+			if rawBody != "" && err != nil && err != subscription.ErrNotFullConfig {
+				// A malformed policy must not silently switch to another UA's
+				// document or lose the location of the offending rule.
+				return nil, err
+			}
+			if !bundle.HasFullConfig() {
+				lastErr = fmt.Errorf("subscription returned nodes without policies; existing configuration preserved")
+				continue
+			}
 		}
 		// Always reject routing-only sing-box JSON skeletons during network subscription fetch
 		// (both NODES_ONLY and FULL_CONFIG) so fallback User-Agents are tried instead of saving
 		// a placeholder CUSTOM node.
-		proxies := ParseSubscriptionContentWithOptions(rawBody, true)
+		proxies, err := parseSubscriptionContent(rawBody, true)
+		if err != nil {
+			return nil, err
+		}
 		if len(proxies) == 0 && !(allowFullConfig && looksLikeFullSubscriptionPayload(rawBody)) {
 			lastErr = fmt.Errorf("no valid proxy nodes found in subscription")
 			continue
@@ -267,37 +278,49 @@ func ParseSubscriptionContent(raw string) []ParsedProxy {
 }
 
 func ParseSubscriptionContentWithOptions(raw string, nodesOnly bool) []ParsedProxy {
+	nodes, _ := parseSubscriptionContent(raw, nodesOnly)
+	return nodes
+}
+
+// Surface unsafe conversions to the network refresh path before it can
+// request a different format and silently replace the saved configuration.
+func parseSubscriptionContent(raw string, nodesOnly bool) ([]ParsedProxy, error) {
 	trimmed := strings.TrimSpace(strings.TrimPrefix(raw, "\uFEFF"))
 	if trimmed == "" {
-		return nil
+		return nil, nil
 	}
 	var out []ParsedProxy
 
 	// 1. JSON (sing-box config, V2Ray config/array, or SIP008 array)
 	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
-		if res := parseJSONPayload(trimmed, nodesOnly); len(res) > 0 {
-			return deduplicateNames(res)
+		if res, err := parseJSONPayload(trimmed, nodesOnly); err != nil {
+			return nil, err
+		} else if len(res) > 0 {
+			return deduplicateNames(res), nil
 		}
 	}
 
 	// 2. WireGuard INI .conf
 	if strings.Contains(trimmed, "[Interface]") && strings.Contains(trimmed, "[Peer]") {
 		if wg, ok := parseWireGuardConf(trimmed); ok {
-			return []ParsedProxy{*wg}
+			return []ParsedProxy{*wg}, nil
 		}
+		return nil, fmt.Errorf("invalid WireGuard interface or peer configuration")
 	}
 
 	// 2b. OpenVPN .ovpn config
 	if looksLikeOpenVPNConf(trimmed) {
 		if ovpn, ok := parseOpenVPNConf(trimmed); ok {
-			return []ParsedProxy{*ovpn}
+			return []ParsedProxy{*ovpn}, nil
 		}
 	}
 
 	// 3. Clash / Mihomo YAML
 	if strings.Contains(trimmed, "proxies:") {
-		if res := parseClashYAML(trimmed); len(res) > 0 {
-			return deduplicateNames(res)
+		if res, err := parseClashYAML(trimmed); err != nil {
+			return nil, err
+		} else if len(res) > 0 {
+			return deduplicateNames(res), nil
 		}
 	}
 
@@ -308,20 +331,24 @@ func ParseSubscriptionContentWithOptions(raw string, nodesOnly bool) []ParsedPro
 		}
 	}
 	if len(out) > 0 {
-		return deduplicateNames(out)
+		return deduplicateNames(out), nil
 	}
 
 	// 5. Base64-encoded share links, Clash YAML, or JSON
 	if dec, err := decodeBase64Flexible(trimmed); err == nil && strings.TrimSpace(dec) != "" && dec != trimmed {
 		cleanDec := strings.TrimSpace(strings.TrimPrefix(dec, "\uFEFF"))
 		if strings.HasPrefix(cleanDec, "{") || strings.HasPrefix(cleanDec, "[") {
-			if res := parseJSONPayload(cleanDec, nodesOnly); len(res) > 0 {
-				return deduplicateNames(res)
+			if res, err := parseJSONPayload(cleanDec, nodesOnly); err != nil {
+				return nil, err
+			} else if len(res) > 0 {
+				return deduplicateNames(res), nil
 			}
 		}
 		if strings.Contains(cleanDec, "proxies:") {
-			if res := parseClashYAML(cleanDec); len(res) > 0 {
-				return deduplicateNames(res)
+			if res, err := parseClashYAML(cleanDec); err != nil {
+				return nil, err
+			} else if len(res) > 0 {
+				return deduplicateNames(res), nil
 			}
 		}
 		for _, line := range strings.Split(cleanDec, "\n") {
@@ -330,14 +357,15 @@ func ParseSubscriptionContentWithOptions(raw string, nodesOnly bool) []ParsedPro
 			}
 		}
 		if len(out) > 0 {
-			return deduplicateNames(out)
+			return deduplicateNames(out), nil
 		}
 	}
 
-	return nil
+	return nil, nil
 }
 
 type jsonExtractResult struct {
+	peerError        error
 	proxies          []ParsedProxy
 	rejectedKnown    int
 	hasUnknownCustom bool
@@ -391,8 +419,12 @@ func extractOutboundsFromJSONDocWithMeta(doc map[string]any) jsonExtractResult {
 					res.rejectedKnown++
 				}
 			case "wireguard", "amneziawg":
-				if p, ok := parseSingBoxWireGuard(ep); ok {
-					res.proxies = append(res.proxies, *p)
+				p, err := subscription.ParseSingBoxWireGuardEndpoint(ep)
+				if err != nil {
+					return jsonExtractResult{peerError: err, rejectedKnown: 1}
+				}
+				if p != nil {
+					res.proxies = append(res.proxies, ParsedProxy{Name: p.Name, Config: model.FromTopologyConfig(p.Config)})
 				} else {
 					res.rejectedKnown++
 				}
@@ -491,7 +523,7 @@ func IsRejectedOnlySingBoxJSON(raw string) bool {
 	return len(res.proxies) == 0 && res.rejectedKnown > 0
 }
 
-func parseJSONPayload(trimmed string, nodesOnly bool) []ParsedProxy {
+func parseJSONPayload(trimmed string, nodesOnly bool) ([]ParsedProxy, error) {
 	// Array of V2Ray/sing-box configs (e.g. 3x-ui /json/) or SIP008 Shadowsocks array
 	if strings.HasPrefix(trimmed, "[") {
 		var arr []map[string]any
@@ -499,7 +531,11 @@ func parseJSONPayload(trimmed string, nodesOnly bool) []ParsedProxy {
 			var out []ParsedProxy
 			for _, item := range arr {
 				if item["outbounds"] != nil || item["endpoints"] != nil {
-					out = append(out, extractOutboundsFromJSONDoc(item)...)
+					res := extractOutboundsFromJSONDocWithMeta(item)
+					if res.peerError != nil {
+						return nil, res.peerError
+					}
+					out = append(out, res.proxies...)
 					continue
 				}
 				if ttNode, ok := parseTrustTunnelSubscriptionJSON(item); ok {
@@ -524,47 +560,50 @@ func parseJSONPayload(trimmed string, nodesOnly bool) []ParsedProxy {
 				name := firstNonEmpty(strVal(item["remarks"]), fmt.Sprintf("SS %s:%d", server, port))
 				out = append(out, ParsedProxy{Name: name, Config: cfg})
 			}
-			return out
+			return out, nil
 		}
 	}
 	// sing-box or V2Ray / Xray config JSON
 	var doc map[string]any
 	if err := json.Unmarshal([]byte(trimmed), &doc); err != nil {
-		return nil
+		return nil, nil
 	}
 	// SIP008 wraps the legacy server array in a versioned object.
 	if servers, ok := doc["servers"].([]any); ok && doc["outbounds"] == nil && doc["endpoints"] == nil {
 		raw, _ := json.Marshal(servers)
-		if nodes := parseJSONPayload(string(raw), nodesOnly); len(nodes) > 0 {
-			return nodes
+		if nodes, err := parseJSONPayload(string(raw), nodesOnly); err != nil || len(nodes) > 0 {
+			return nodes, err
 		}
 	}
 	extracted := extractOutboundsFromJSONDocWithMeta(doc)
+	if extracted.peerError != nil {
+		return nil, extracted.peerError
+	}
 	if len(extracted.proxies) > 0 {
-		return extracted.proxies
+		return extracted.proxies, nil
 	}
 	if ttNode, ok := parseTrustTunnelSubscriptionJSON(doc); ok {
-		return []ParsedProxy{*ttNode}
+		return []ParsedProxy{*ttNode}, nil
 	}
 	if isIncompatibleV2RayJSON(doc) {
-		return nil
+		return nil, nil
 	}
 	// Never bypass protocol validation by wrapping rejected known proxy/endpoint definitions as CUSTOM.
 	if extracted.rejectedKnown > 0 {
-		return nil
+		return nil, nil
 	}
 	// A subscription server may return only routing skeletons for one User-Agent and real nodes for another.
 	if nodesOnly && hasOnlyRoutingOutbounds(doc) {
-		return nil
+		return nil, nil
 	}
 	// Only wrap as Custom sing-box when the JSON actually uses sing-box schema (never V2Ray/Xray config JSON).
 	if doc["inbounds"] != nil || doc["outbounds"] != nil || doc["endpoints"] != nil {
 		cfg := model.DefaultProxyConfig()
 		cfg.Protocol = model.ProtocolCustom
 		cfg.RawSingBoxJson = trimmed
-		return []ParsedProxy{{Name: "Custom sing-box", Config: cfg}}
+		return []ParsedProxy{{Name: "Custom sing-box", Config: cfg}}, nil
 	}
-	return nil
+	return nil, nil
 }
 
 // isIncompatibleV2RayJSON detects V2Ray / Xray full config JSONs (e.g. log.loglevel, routing,
@@ -913,40 +952,6 @@ func parseTrustTunnelSubscriptionJSON(doc map[string]any) (*ParsedProxy, bool) {
 	return &ParsedProxy{Name: name, Config: cfg}, true
 }
 
-func parseSingBoxWireGuard(ep map[string]any) (*ParsedProxy, bool) {
-	peers, _ := ep["peers"].([]any)
-	if len(peers) == 0 {
-		return nil, false
-	}
-	peer, ok := peers[0].(map[string]any)
-	if !ok {
-		return nil, false
-	}
-	server := strVal(peer["address"])
-	port := intVal(peer["port"], 51820)
-	if server == "" {
-		return nil, false
-	}
-	cfg := model.DefaultProxyConfig()
-	cfg.Protocol = model.ProtocolWireGuard
-	cfg.Server = server
-	cfg.ServerPort = port
-	cfg.WgPrivateKey = strVal(ep["private_key"])
-	awgOpts, awgOK := subscription.AmneziaOptionsStrict(ep["amnezia"])
-	if !awgOK {
-		return nil, false
-	}
-	cfg.WgAmnezia = awgOpts
-	cfg.WgPeerPublicKey = strVal(peer["public_key"])
-	cfg.WgPreSharedKey = strVal(peer["pre_shared_key"])
-	cfg.WgMtu = intVal(ep["mtu"], 1280)
-	if addrs := anyToStringSlice(ep["address"]); len(addrs) > 0 {
-		cfg.WgLocalAddresses = addrs
-	}
-	name := firstNonEmpty(strVal(ep["tag"]), fmt.Sprintf("WG %s:%d", server, port))
-	return &ParsedProxy{Name: name, Config: cfg}, true
-}
-
 func parseSingBoxOpenVPN(ep map[string]any) (*ParsedProxy, bool) {
 	server := strings.TrimSpace(strVal(ep["server"]))
 	port := intVal(ep["server_port"], 1194)
@@ -1263,9 +1268,10 @@ func parseSingBoxOutbound(ob map[string]any) (*ParsedProxy, bool) {
 
 func parseWireGuardConf(raw string) (*ParsedProxy, bool) {
 	cfg := model.DefaultProxyConfig()
-	cfg.Protocol = model.ProtocolWireGuard
 	seenAmnezia := make(map[string]struct{})
 	section := ""
+	var peers []any
+	var peer map[string]any
 	for _, line := range strings.Split(raw, "\n") {
 		t := strings.TrimSpace(line)
 		if t == "" || strings.HasPrefix(t, "#") || strings.HasPrefix(t, ";") {
@@ -1273,6 +1279,10 @@ func parseWireGuardConf(raw string) (*ParsedProxy, bool) {
 		}
 		if strings.HasPrefix(t, "[") && strings.HasSuffix(t, "]") {
 			section = strings.ToLower(t)
+			if section == "[peer]" {
+				peer = make(map[string]any)
+				peers = append(peers, peer)
+			}
 			continue
 		}
 		k, v, ok := strings.Cut(t, "=")
@@ -1280,6 +1290,7 @@ func parseWireGuardConf(raw string) (*ParsedProxy, bool) {
 			continue
 		}
 		k = strings.ToLower(strings.TrimSpace(k))
+		v, _, _ = strings.Cut(v, "#")
 		v = strings.TrimSpace(v)
 		switch section {
 		case "[interface]":
@@ -1320,21 +1331,51 @@ func parseWireGuardConf(raw string) (*ParsedProxy, bool) {
 		case "[peer]":
 			switch k {
 			case "publickey":
-				cfg.WgPeerPublicKey = v
+				peer["public_key"] = v
 			case "presharedkey":
-				cfg.WgPreSharedKey = v
+				peer["pre_shared_key"] = v
 			case "endpoint":
-				if h, pStr, err := splitHostPort(v); err == nil {
-					cfg.Server = h
-					cfg.ServerPort = parsePortOrDefault(pStr, 51820)
+				host, port, err := splitHostPort(v)
+				if err != nil {
+					return nil, false
 				}
+				peer["address"], peer["port"] = host, parsePortOrDefault(port, 0)
+			case "allowedips":
+				ips, _ := peer["allowed_ips"].([]string)
+				peer["allowed_ips"] = append(ips, splitCSV(v)...)
+			case "persistentkeepalive":
+				if strings.EqualFold(v, "off") {
+					v = "0"
+				}
+				n, err := strconv.ParseUint(v, 10, 16)
+				if err != nil {
+					return nil, false
+				}
+				peer["persistent_keepalive_interval"] = n
+			default:
+				return nil, false
 			}
 		}
 	}
-	if cfg.Server == "" || cfg.WgPrivateKey == "" || cfg.WgPeerPublicKey == "" {
+	if len(cfg.WgAmnezia) > 0 && len(peers) != 1 {
 		return nil, false
 	}
-	return &ParsedProxy{Name: fmt.Sprintf("WG %s:%d", cfg.Server, cfg.ServerPort), Config: cfg}, true
+	// Only legacy single-peer .conf files may omit AllowedIPs.
+	_, explicit := peer["allowed_ips"]
+	if len(peers) == 1 && !explicit {
+		peer["allowed_ips"] = []string{"0.0.0.0/0", "::/0"}
+	}
+	p, err := subscription.ParseSingBoxWireGuardEndpoint(map[string]any{
+		"peers": peers, "private_key": cfg.WgPrivateKey, "address": cfg.WgLocalAddresses, "mtu": cfg.WgMtu,
+	})
+	if err != nil || p == nil {
+		return nil, false
+	}
+	if !explicit && len(peers) == 1 {
+		p.Config.WgAllowedIPs = nil
+	}
+	p.Config.WgAmnezia = cfg.WgAmnezia
+	return &ParsedProxy{Name: p.Name, Config: model.FromTopologyConfig(p.Config)}, true
 }
 
 func looksLikeOpenVPNConf(raw string) bool {
@@ -1553,10 +1594,10 @@ type clashDoc struct {
 	} `yaml:"dns"`
 }
 
-func parseClashYAML(raw string) []ParsedProxy {
+func parseClashYAML(raw string) ([]ParsedProxy, error) {
 	var doc clashDoc
 	if err := subscription.DecodeClash(raw, &doc); err != nil || len(doc.Proxies) == 0 {
-		return nil
+		return nil, nil
 	}
 	dnsCfg := subscription.NewClashDNSConfig(
 		doc.DNS.ProxyServerNameserver,
@@ -1565,22 +1606,33 @@ func parseClashYAML(raw string) []ParsedProxy {
 	)
 	var out []ParsedProxy
 	for _, m := range doc.Proxies {
-		if p, ok := parseClashProxyMap(m, dnsCfg); ok {
+		p, err := parseClashProxyMap(m, dnsCfg)
+		if err != nil {
+			return nil, err
+		}
+		if p != nil {
 			out = append(out, *p)
 		}
 	}
-	return out
+	return out, nil
 }
 
-func parseClashProxyMap(m map[string]any, dnsCfg subscription.ClashDNSConfig) (*ParsedProxy, bool) {
-	t := strings.ToLower(strVal(m["type"]))
+func parseClashProxyMap(m map[string]any, dnsCfg subscription.ClashDNSConfig) (*ParsedProxy, error) {
+	t := strings.ToLower(strings.TrimSpace(strVal(m["type"])))
+	if t == "wireguard" {
+		node, err := subscription.ParseClashWireGuard(m, dnsCfg)
+		if err != nil || node == nil {
+			return nil, err
+		}
+		return &ParsedProxy{Name: node.Name, Config: model.FromTopologyConfig(node.Config)}, nil
+	}
 	server := strVal(m["server"])
 	port := intVal(m["port"], 0)
 	if port <= 0 {
 		port = parseFirstPortFromPortsSpec(firstNonEmpty(strVal(m["ports"]), strVal(m["port-range"])))
 	}
 	if server == "" || port <= 0 {
-		return nil, false
+		return nil, nil
 	}
 	name := firstNonEmpty(strVal(m["name"]), fmt.Sprintf("%s %s:%d", strings.ToUpper(t), server, port))
 	cfg := model.DefaultProxyConfig()
@@ -1720,33 +1772,6 @@ func parseClashProxyMap(m map[string]any, dnsCfg subscription.ClashDNSConfig) (*
 		cfg.CongestionControl = firstNonEmpty(strVal(m["congestion-controller"]), strVal(m["congestion-control"]), "bbr")
 		cfg.UdpRelayMode = firstNonEmpty(strVal(m["udp-relay-mode"]), "native")
 		cfg.ZeroRttHandshake = boolVal(m["reduce-rtt"])
-	case "wireguard":
-		cfg.Protocol = model.ProtocolWireGuard
-		cfg.WgPrivateKey = strVal(m["private-key"])
-		awgOpts, awgOK := subscription.AmneziaOptionsStrict(m["amnezia-wg-option"])
-		if !awgOK {
-			return nil, false
-		}
-		cfg.WgAmnezia = awgOpts
-		cfg.WgPeerPublicKey = strVal(m["public-key"])
-		cfg.WgPreSharedKey = strVal(m["pre-shared-key"])
-		cfg.WgMtu = intVal(m["mtu"], 1280)
-		var addrs []string
-		if ip := strVal(m["ip"]); ip != "" {
-			if !strings.Contains(ip, "/") {
-				ip += "/32"
-			}
-			addrs = append(addrs, ip)
-		}
-		if ipv6 := strVal(m["ipv6"]); ipv6 != "" {
-			if !strings.Contains(ipv6, "/") {
-				ipv6 += "/128"
-			}
-			addrs = append(addrs, ipv6)
-		}
-		if len(addrs) > 0 {
-			cfg.WgLocalAddresses = addrs
-		}
 	case "naive":
 		cfg.Protocol = model.ProtocolNaive
 		cfg.Username = strVal(m["username"])
@@ -1838,7 +1863,7 @@ func parseClashProxyMap(m map[string]any, dnsCfg subscription.ClashDNSConfig) (*
 		cfg.TlsEnabled = boolVal(m["tls"])
 		cfg.Sni = firstNonEmpty(strVal(m["sni"]), strVal(m["servername"]))
 	default:
-		return nil, false
+		return nil, nil
 	}
 
 	if smux, ok := m["smux"].(map[string]any); ok && boolVal(smux["enabled"]) {
@@ -1854,7 +1879,7 @@ func parseClashProxyMap(m map[string]any, dnsCfg subscription.ClashDNSConfig) (*
 		cfg.EchConfig = strVal(echOpts["config"])
 		cfg.EchQueryServerName = strVal(echOpts["query-server-name"])
 	}
-	return &ParsedProxy{Name: name, Config: cfg}, true
+	return &ParsedProxy{Name: name, Config: cfg}, nil
 }
 
 func applyClashTransport(cfg *model.ProxyConfig, m map[string]any) {

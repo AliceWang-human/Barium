@@ -28,7 +28,7 @@ import { QrImportDialog } from '@/components/QrImportDialog'
 import { resolveActiveGroupId, useAppStore } from '@/store/useAppStore'
 import { protocolShortTag } from '@/utils/format'
 import { macText } from '@/utils/macAccess'
-import type { PolicyGroup, ProxyConfig, ProxyProfile, ProxyProtocol } from '@shared/types'
+import { subscriptionRules, type PolicyGroup, type ProxyConfig, type ProxyProfile, type ProxyProtocol } from '@shared/types'
 
 const PROTOCOLS: ProxyProtocol[] = [
   'VLESS',
@@ -219,14 +219,12 @@ export const ProxiesPage: React.FC = () => {
     return policyGroups.filter((g) => (g.originGroupId || 0) === viewingPolicyOriginId)
   }, [policyGroups, viewingPolicyOriginId])
   const scopedRules = useMemo(() => {
-    if (viewingSubEntity?.importMode === 'FULL_CONFIG') {
-      const owned = rules.filter((r) => (r.originGroupId || 0) === activeGroupId)
-      if (owned.length > 0) return owned
-    }
+    const owned = subscriptionRules(viewingSubEntity, rules)
+    if (owned) return owned
     const profileId = [viewingSubEntity?.routingProfileId?.trim(), settings?.activeRoutingProfileId?.trim()]
       .find((id) => id && routingProfiles.some((profile) => profile.id === id)) || 'default'
     return rules.filter((r) => (r.originGroupId || 0) === 0 && (r.profileId || 'default') === profileId)
-  }, [rules, viewingSubEntity, activeGroupId, routingProfiles, settings?.activeRoutingProfileId])
+  }, [rules, viewingSubEntity, routingProfiles, settings?.activeRoutingProfileId])
   // A full subscription can own only groups or only rules. Its fallback
   // belongs to a different scope and must not be rewritten by this editor.
   const editableRules = useMemo(
@@ -421,8 +419,12 @@ export const ProxiesPage: React.FC = () => {
                       glyph: 'Delete',
                       danger: true,
                       onClick: async () => {
-                        const n = await deleteTimedOut(activeGroupId)
-                        toast(strings.deletedTimedOut(n), 'info')
+                        try {
+                          const n = await deleteTimedOut(activeGroupId)
+                          toast(strings.deletedTimedOut(n), 'info')
+                        } catch (err) {
+                          toast((err as Error).message, 'error')
+                        }
                       }
                     }
                   ]
@@ -911,6 +913,11 @@ const NodeEditorForm: React.FC<{
         } else {
           delete config.wgAmnezia
           delete config.wgPreSharedKey
+          delete config.wgPrivateKey
+          delete config.wgAllowedIPs
+          delete config.wgReserved
+          delete config.wgPersistentKeepalive
+          delete config.wgAdditionalPeers
         }
         if (cfg.protocol === 'HYSTERIA2') {
           config.realmStun = realmStun.split(',').map((s) => s.trim()).filter(Boolean)
@@ -2039,6 +2046,18 @@ const NodeEditorForm: React.FC<{
 
           {cfg.protocol === 'WIREGUARD' && (
             <div className="grid grid-cols-2 gap-3">
+              {!!cfg.wgAdditionalPeers?.length && (
+                <p className="col-span-2 text-[12px]" style={{ color: 'var(--hb-text-muted)' }}>
+                  {isEnglish
+                    ? `Server and peer fields edit the first of ${cfg.wgAdditionalPeers.length + 1} peers. Other peers are preserved.`
+                    : `共 ${cfg.wgAdditionalPeers.length + 1} 个对端。服务器和对端密钥仅修改第一个对端，其余对端保持不变。`}
+                </p>
+              )}
+              {!!cfg.wgAllowedIPs?.length && (
+                <p className="col-span-2 break-all text-[12px]" style={{ color: 'var(--hb-text-muted)' }}>
+                  {isEnglish ? 'Allowed IPs' : '允许网段'} · {cfg.wgAllowedIPs.join(', ')}
+                </p>
+              )}
               <SecretField
                 mono
                 type="password"
@@ -2046,16 +2065,18 @@ const NodeEditorForm: React.FC<{
                 value={cfg.wgPreSharedKey || ''}
                 onChange={(v) => patch({ wgPreSharedKey: v })}
               />
-              <PrismTextField
-                mono
-                label="AmneziaWG (.conf)"
-                className="col-span-2"
-                multiline
-                rows={3}
-                value={awg}
-                onChange={setAwg}
-                placeholder={"Jc = 5\nJmin = 40\nJmax = 80"}
-              />
+              {!cfg.wgAdditionalPeers?.length && !cfg.wgReserved?.length && (
+                <PrismTextField
+                  mono
+                  label="AmneziaWG (.conf)"
+                  className="col-span-2"
+                  multiline
+                  rows={3}
+                  value={awg}
+                  onChange={setAwg}
+                  placeholder={"Jc = 5\nJmin = 40\nJmax = 80"}
+                />
+              )}
               <SecretField
                 mono
                 label={strings.nodeWgPrivateKey}

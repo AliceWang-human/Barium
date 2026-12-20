@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -41,6 +42,8 @@ type Store struct {
 	staged         bool
 	configRevision uint64
 	stageRevision  uint64 // immutable parent revision captured by PrepareSubscription
+	stageBase      *persistedData
+	checkRemovals  bool
 	filePath       string
 	data           persistedData
 	onMutate       func()
@@ -100,7 +103,7 @@ func (s *Store) SnapshotWithRev(readRev func() uint64) (StoreSnapshot, uint64) {
 		return profiles[i].ID < profiles[j].ID
 	})
 
-	rules := append([]model.RoutingRule(nil), s.data.Rules...)
+	rules := append([]model.RoutingRule{}, s.data.Rules...)
 	sort.Slice(rules, func(i, j int) bool {
 		if rules[i].OrderIndex != rules[j].OrderIndex {
 			return rules[i].OrderIndex < rules[j].OrderIndex
@@ -160,7 +163,7 @@ func Open(dataDir string) (*Store, error) {
 				AutoCheckUpdate: true,
 			},
 		}
-		decodeErr := json.Unmarshal(raw, &d)
+		decodeErr := decodePersistedData(raw, &d)
 		if decodeErr == nil && d.Version > 0 {
 			s.data = d
 			s.normalizeLocked()
@@ -174,6 +177,26 @@ func Open(dataDir string) (*Store, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+// Only a legacy document without a rules field needs initial rules. Older
+// snapshots could encode a deliberately empty collection as null.
+func decodePersistedData(raw []byte, d *persistedData) error {
+	if err := json.Unmarshal(raw, d); err != nil {
+		return err
+	}
+	if d.Rules == nil {
+		var fields struct {
+			Rules json.RawMessage `json:"rules"`
+		}
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			return err
+		}
+		if fields.Rules == nil {
+			d.Rules = DefaultRoutingRules()
+		}
+	}
+	return nil
 }
 
 func defaultPersistedData() persistedData {
@@ -296,13 +319,8 @@ func (s *Store) normalizeLocked() {
 		}
 		seenRuleIDs[s.data.Rules[i].ID] = true
 	}
-	if len(s.data.Rules) == 0 {
-		rules := DefaultRoutingRules()
-		for i := range rules {
-			rules[i].ID = s.data.NextRuleID
-			s.data.NextRuleID++
-		}
-		s.data.Rules = rules
+	if s.data.Rules == nil {
+		s.data.Rules = []model.RoutingRule{}
 	}
 	if s.data.Settings.LightweightMode != "CORE" {
 		s.data.Settings.LightweightMode = "TRAY"
@@ -316,8 +334,12 @@ func (s *Store) normalizeLocked() {
 	// Older stores do not have controller settings. Never recover an
 	// invalid or conflicting listener by enabling defaults or wiping saved secrets.
 	external := &s.data.Settings.ExternalController
-	external.SuppressCustom = false
-	external.Native.SuppressCustom = false
+	// Keep ownership of a custom listener when normalization has to disable
+	// the managed one. Otherwise a migrated LAN address or invalid secret
+	// would silently switch credentials and reopen the overridden API.
+	managedClash := external.Enabled || external.SuppressCustom
+	managedNative := external.Native.Enabled || external.Native.SuppressCustom
+	nativePort := external.Native.Port
 	defaults := controller.Defaults()
 	if normHost, err := controller.NormalizeHost(external.Host); err == nil {
 		external.Host = normHost
@@ -350,6 +372,9 @@ func (s *Store) normalizeLocked() {
 	if external.Native.Enabled && external.Validate(s.data.Settings.MixedPort) != nil {
 		external.Native.Enabled = false
 	}
+	external.SuppressCustom = managedClash && !external.Enabled
+	// Native takeover only applies to the exact port originally configured.
+	external.Native.SuppressCustom = managedNative && !external.Native.Enabled && external.Native.Port == nativePort
 	if s.data.Settings.TunMtu < 1280 || s.data.Settings.TunMtu > 9000 {
 		s.data.Settings.TunMtu = model.DefaultTunMTU()
 	}
@@ -491,7 +516,7 @@ func (s *Store) PrepareSubscription() (*Store, func() error) {
 	s.mu.RLock()
 	revision := s.configRevision
 	baseSnapshot := clonePersistedData(s.data)
-	view := &Store{data: clonePersistedData(s.data), staged: true, stageRevision: revision}
+	view := &Store{data: clonePersistedData(s.data), staged: true, stageRevision: revision, stageBase: &baseSnapshot}
 	s.mu.RUnlock()
 	baseByID := make(map[int64]model.ProxyProfile, len(baseSnapshot.Profiles))
 	for _, p := range baseSnapshot.Profiles {
@@ -503,6 +528,9 @@ func (s *Store) PrepareSubscription() (*Store, func() error) {
 		defer s.mu.Unlock()
 		if revision != s.configRevision {
 			return ErrStagedRevisionConflict
+		}
+		if err := view.ValidateRemovals(); err != nil {
+			return err
 		}
 		// Measurements can change concurrently (live traffic or URLTest while CheckConfig/start runs).
 		// Carry forward only concurrent deltas on matching surviving endpoints, never overwriting
@@ -622,6 +650,12 @@ func cloneProxyProfile(in model.ProxyProfile) model.ProxyProfile {
 	cp.Config.SshHostKey = append([]string(nil), in.Config.SshHostKey...)
 	cp.Config.WgLocalAddresses = append([]string(nil), in.Config.WgLocalAddresses...)
 	cp.Config.WgReserved = append([]int(nil), in.Config.WgReserved...)
+	cp.Config.WgAllowedIPs = append([]string(nil), in.Config.WgAllowedIPs...)
+	cp.Config.WgAdditionalPeers = append([]model.WireGuardPeer(nil), in.Config.WgAdditionalPeers...)
+	for i, peer := range cp.Config.WgAdditionalPeers {
+		cp.Config.WgAdditionalPeers[i].AllowedIPs = append([]string(nil), peer.AllowedIPs...)
+		cp.Config.WgAdditionalPeers[i].Reserved = append([]int(nil), peer.Reserved...)
+	}
 	cp.Config.MasqueLocalAddresses = append([]string(nil), in.Config.MasqueLocalAddresses...)
 	cp.Config.OvpnPeerFingerprints = append([]string(nil), in.Config.OvpnPeerFingerprints...)
 	cp.Config.OvpnDataCiphers = append([]string(nil), in.Config.OvpnDataCiphers...)
@@ -646,13 +680,13 @@ func clonePersistedData(in persistedData) persistedData {
 	cp.Settings = cloneSettings(in.Settings)
 	cp.Groups = append([]model.ProxyGroup(nil), in.Groups...)
 	cp.Profiles = cloneProxyProfiles(in.Profiles)
-	cp.Rules = append([]model.RoutingRule(nil), in.Rules...)
+	cp.Rules = append([]model.RoutingRule{}, in.Rules...)
 	if in.PolicyGroups != nil {
 		cp.PolicyGroups = make([]model.PolicyGroup, len(in.PolicyGroups))
 		for i, g := range in.PolicyGroups {
 			pg := g
-			pg.MemberRefs = append([]string(nil), g.MemberRefs...)
-			pg.SourceGroupIds = append([]int64(nil), g.SourceGroupIds...)
+			pg.MemberRefs = slices.Clone(g.MemberRefs)
+			pg.SourceGroupIds = slices.Clone(g.SourceGroupIds)
 			cp.PolicyGroups[i] = pg
 		}
 	}
@@ -760,11 +794,14 @@ func (s *Store) UpdateGroup(g model.ProxyGroup) (model.ProxyGroup, error) {
 		if s.data.Groups[i].ID == g.ID {
 			prevData := clonePersistedData(s.data)
 			prev := s.data.Groups[i]
+			// Only a successful full import may replace the subscription's final target.
+			g.DefaultOutbound = prev.DefaultOutbound
 			downgradedFromFull := strings.EqualFold(prev.ImportMode, "FULL_CONFIG") &&
 				!strings.EqualFold(g.ImportMode, "FULL_CONFIG")
 			if downgradedFromFull {
 				g.ImportMode = "NODES_ONLY"
 				g.HostsJson = ""
+				g.DefaultOutbound = ""
 				nextPGs := make([]model.PolicyGroup, 0, len(s.data.PolicyGroups))
 				for _, pg := range s.data.PolicyGroups {
 					if pg.OriginGroupId != g.ID {
@@ -791,6 +828,9 @@ func (s *Store) UpdateGroup(g model.ProxyGroup) (model.ProxyGroup, error) {
 }
 
 func (s *Store) DeleteGroup(id int64) error {
+	if id <= 0 {
+		return errors.New("group not found")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	prev := clonePersistedData(s.data)
@@ -801,6 +841,10 @@ func (s *Store) DeleteGroup(id int64) error {
 		}
 	}
 	s.data.Groups = nextGroups
+	if len(nextGroups) == 0 {
+		// A valid backup must contain at least one group.
+		s.ensureTargetGroupLocked(0)
+	}
 
 	nextProfiles := make([]model.ProxyProfile, 0, len(s.data.Profiles))
 	for _, p := range s.data.Profiles {
@@ -835,7 +879,7 @@ func (s *Store) DeleteGroup(id int64) error {
 		s.data.Settings.SelectedProfileId = s.firstProfileIDLocked()
 	}
 	s.syncSelectedGroupToProfileLocked()
-	return s.commitLocked(prev)
+	return s.commitRemovalLocked(prev)
 }
 
 func (s *Store) ensureTargetGroupLocked(groupID int64) int64 {
@@ -884,7 +928,7 @@ func (s *Store) PruneEmptyDefaultGroup() error {
 	if s.data.Settings.SelectedGroupId == 1 && len(s.data.Groups) > 0 {
 		s.data.Settings.SelectedGroupId = s.data.Groups[0].ID
 	}
-	return s.commitLocked(prev)
+	return s.commitRemovalLocked(prev)
 }
 
 func (s *Store) Profiles() []model.ProxyProfile {
@@ -1013,7 +1057,7 @@ func (s *Store) ReplaceGroupProfilesWithRemap(groupID int64, profiles []model.Pr
 		s.data.Settings.SelectedGroupId = groupID
 	}
 	s.syncSelectedGroupToProfileLocked()
-	if err := s.commitLocked(prev); err != nil {
+	if err := s.commitRemovalLocked(prev); err != nil {
 		return nil, nil, err
 	}
 	return added, remap, nil
@@ -1270,91 +1314,13 @@ func BuildProfileIDRemap(oldList, newList []model.ProxyProfile) map[int64]int64 
 }
 
 func (s *Store) remapNodeRefsLocked(remap map[int64]int64) {
-	rewrite := func(raw string) string {
-		t := strings.TrimSpace(raw)
-		if !strings.HasPrefix(t, "node:") {
-			return raw
-		}
-		oldID, err := strconv.ParseInt(strings.TrimPrefix(t, "node:"), 10, 64)
-		if err != nil {
-			return raw
-		}
-		if newID, ok := remap[oldID]; ok && newID != oldID {
-			return fmt.Sprintf("node:%d", newID)
-		}
-		return raw
-	}
-	rewriteSelection := func(raw string) string {
-		t := strings.TrimSpace(raw)
-		if strings.HasPrefix(t, "node_") {
-			if oldID, err := strconv.ParseInt(strings.TrimPrefix(t, "node_"), 10, 64); err == nil && oldID > 0 {
-				if newID, ok := remap[oldID]; ok {
-					return fmt.Sprintf("node:%d", newID)
-				}
-				return fmt.Sprintf("node:%d", oldID)
-			}
-		}
-		return rewrite(raw)
-	}
-	for i := range s.data.Profiles {
-		p := &s.data.Profiles[i]
-		if p.Config.DetourRef != "" {
-			p.Config.DetourRef = rewrite(p.Config.DetourRef)
-		}
-		if len(p.Config.ChainHops) > 0 {
-			hops := append([]string(nil), p.Config.ChainHops...)
-			for j := range hops {
-				hops[j] = rewrite(hops[j])
-			}
-			p.Config.ChainHops = hops
-		}
-	}
-	for i := range s.data.PolicyGroups {
-		pg := &s.data.PolicyGroups[i]
-		if pg.Selected != "" {
-			pg.Selected = rewriteSelection(pg.Selected)
-		}
-		if len(pg.MemberRefs) > 0 {
-			refs := append([]string(nil), pg.MemberRefs...)
-			for j := range refs {
-				refs[j] = rewrite(refs[j])
-			}
-			pg.MemberRefs = refs
-		}
-	}
-	for i := range s.data.Rules {
-		s.data.Rules[i].Outbound = rewrite(s.data.Rules[i].Outbound)
-	}
-	if strings.TrimSpace(s.data.Settings.OverrideJson) != "" {
-		var ov map[string]any
-		if err := json.Unmarshal([]byte(s.data.Settings.OverrideJson), &ov); err == nil {
-			if arr, ok := ov["appendNodeGroups"].([]any); ok {
-				changed := false
-				for _, item := range arr {
-					entry, ok := item.(map[string]any)
-					if !ok {
-						continue
-					}
-					refs, ok := entry["memberRefs"].([]any)
-					if !ok {
-						continue
-					}
-					for k, rv := range refs {
-						if rs, ok := rv.(string); ok {
-							nr := rewrite(rs)
-							if nr != rs {
-								refs[k] = nr
-								changed = true
-							}
-						}
-					}
-				}
-				if changed {
-					if raw, mErr := json.Marshal(ov); mErr == nil {
-						s.data.Settings.OverrideJson = string(raw)
-					}
-				}
-			}
+	visitTargets(&s.data, func(_ int64, _ string, _ int64, ref string) string {
+		next, _ := remapNodeRefString(ref, remap)
+		return next
+	})
+	for gid, pid := range s.data.Settings.LastProfileByGroup {
+		if next, ok := remap[pid]; ok {
+			s.data.Settings.LastProfileByGroup[gid] = next
 		}
 	}
 }
@@ -1404,7 +1370,7 @@ func (s *Store) DeleteProfile(id int64) error {
 		s.data.Settings.SelectedProfileId = s.firstProfileIDLocked()
 	}
 	s.syncSelectedGroupToProfileLocked()
-	return s.commitLocked(prev)
+	return s.commitRemovalLocked(prev)
 }
 
 func (s *Store) UpdateProfileLatency(id int64, latencyMs int) error {
@@ -1475,7 +1441,7 @@ func (s *Store) DeleteTimedOutProfiles(groupID int64) (int, error) {
 		s.data.Settings.SelectedProfileId = s.firstProfileIDLocked()
 	}
 	s.syncSelectedGroupToProfileLocked()
-	if err := s.commitLocked(prev); err != nil {
+	if err := s.commitRemovalLocked(prev); err != nil {
 		return 0, err
 	}
 	return removed, nil
@@ -1760,6 +1726,12 @@ func (s *Store) DeduplicateProfiles(groupID int64) (int, map[int64]int64, bool, 
 			}
 		}
 	}
+	for i := range s.data.Groups {
+		if ref, changed := remapNodeRefString(s.data.Groups[i].DefaultOutbound, remapped); changed {
+			s.data.Groups[i].DefaultOutbound = ref
+			changedRuntime = true
+		}
+	}
 	for i := range s.data.Rules {
 		if nextOb, changed := remapNodeRefString(s.data.Rules[i].Outbound, remapped); changed {
 			s.data.Rules[i].Outbound = nextOb
@@ -1792,7 +1764,7 @@ func (s *Store) DeduplicateProfiles(groupID int64) (int, map[int64]int64, bool, 
 		changedRuntime = true
 	}
 	s.syncSelectedGroupToProfileLocked()
-	if err := s.commitLocked(prev); err != nil {
+	if err := s.commitRemovalLocked(prev); err != nil {
 		return 0, nil, false, err
 	}
 	return len(removedSet), remapped, changedRuntime, nil
@@ -1999,7 +1971,7 @@ func (s *Store) ResetAllProfileTraffic() error {
 func (s *Store) Rules() []model.RoutingRule {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	out := append([]model.RoutingRule(nil), s.data.Rules...)
+	out := append([]model.RoutingRule{}, s.data.Rules...)
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].OrderIndex != out[j].OrderIndex {
 			return out[i].OrderIndex < out[j].OrderIndex
@@ -2093,7 +2065,7 @@ func (s *Store) BackupRoutingState() RoutingStateBackup {
 		grpBindings[g.ID] = g.RoutingProfileID
 	}
 	return RoutingStateBackup{
-		Rules:                  append([]model.RoutingRule(nil), s.data.Rules...),
+		Rules:                  append([]model.RoutingRule{}, s.data.Rules...),
 		RoutingProfiles:        append([]model.RoutingProfile(nil), s.data.RoutingProfiles...),
 		GroupRoutingProfileIDs: grpBindings,
 		ActiveRoutingProfileID: s.data.Settings.ActiveRoutingProfileID,
@@ -2105,7 +2077,7 @@ func (s *Store) RestoreRoutingState(bk RoutingStateBackup) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	prev := clonePersistedData(s.data)
-	s.data.Rules = append([]model.RoutingRule(nil), bk.Rules...)
+	s.data.Rules = append([]model.RoutingRule{}, bk.Rules...)
 	s.data.RoutingProfiles = append([]model.RoutingProfile(nil), bk.RoutingProfiles...)
 	s.data.Settings.ActiveRoutingProfileID = bk.ActiveRoutingProfileID
 	s.data.NextRuleID = bk.NextRuleID
@@ -2178,7 +2150,7 @@ func (s *Store) ResetDefaultRules(profileID ...string) ([]model.RoutingRule, err
 	if err := s.commitLocked(prev); err != nil {
 		return nil, err
 	}
-	return append([]model.RoutingRule(nil), kept...), nil
+	return append([]model.RoutingRule{}, kept...), nil
 }
 
 func (s *Store) RoutingProfiles() []model.RoutingProfile {
@@ -2427,7 +2399,7 @@ func (s *Store) ImportBackupJSON(raw string) error {
 		}
 	} else {
 		d.Settings.AutoCheckUpdate = true
-		if err := json.Unmarshal([]byte(raw), &d); err != nil {
+		if err := decodePersistedData([]byte(raw), &d); err != nil {
 			return err
 		}
 		if d.Version <= 0 {
@@ -2467,7 +2439,7 @@ func (s *Store) ReplaceSyncedDataWithRoutingProfiles(
 	s.data.Settings = settings
 	s.data.Groups = append([]model.ProxyGroup(nil), groups...)
 	s.data.Profiles = cloneProxyProfiles(profiles)
-	s.data.Rules = append([]model.RoutingRule(nil), rules...)
+	s.data.Rules = append([]model.RoutingRule{}, rules...)
 	if runtime.GOOS == "darwin" || policyGroups != nil {
 		s.data.PolicyGroups = append([]model.PolicyGroup(nil), policyGroups...)
 	}
@@ -2546,12 +2518,8 @@ func (s *Store) SavePolicyGroup(g model.PolicyGroup) (model.PolicyGroup, error) 
 	if g.IdleTimeoutSec <= 0 {
 		g.IdleTimeoutSec = 1800
 	}
-	if g.MemberRefs == nil {
-		g.MemberRefs = []string{}
-	}
-	if g.SourceGroupIds == nil {
-		g.SourceGroupIds = []int64{}
-	}
+	g.MemberRefs = append([]string{}, g.MemberRefs...)
+	g.SourceGroupIds = append([]int64{}, g.SourceGroupIds...)
 	for _, existing := range s.data.PolicyGroups {
 		if existing.Tag == g.Tag && existing.OriginGroupId == g.OriginGroupId && existing.ID != g.ID {
 			return model.PolicyGroup{}, errors.New("policy group with this name already exists")
@@ -2569,11 +2537,17 @@ func (s *Store) SavePolicyGroup(g model.PolicyGroup) (model.PolicyGroup, error) 
 		found := false
 		for i := range s.data.PolicyGroups {
 			if s.data.PolicyGroups[i].ID == g.ID {
-				oldTag := s.data.PolicyGroups[i].Tag
+				old := s.data.PolicyGroups[i]
+				if old.OriginGroupId != g.OriginGroupId {
+					return model.PolicyGroup{}, errors.New("cannot change policy group ownership")
+				}
 				s.data.PolicyGroups[i] = g
-				// Keep references aligned if renamed
-				if oldTag != g.Tag {
-					s.renamePolicyGroupRefsLocked(oldTag, g.Tag)
+				if old.Tag != g.Tag {
+					if err := s.renamePolicyGroupRefsLocked(prev, old, g); err != nil {
+						s.data = prev
+						return model.PolicyGroup{}, err
+					}
+					g = s.data.PolicyGroups[i]
 				}
 				found = true
 				break
@@ -2587,25 +2561,6 @@ func (s *Store) SavePolicyGroup(g model.PolicyGroup) (model.PolicyGroup, error) 
 		return model.PolicyGroup{}, err
 	}
 	return g, nil
-}
-
-func (s *Store) renamePolicyGroupRefsLocked(oldTag, newTag string) {
-	oldRef, newRef := "pg:"+oldTag, "pg:"+newTag
-	for i := range s.data.PolicyGroups {
-		if s.data.PolicyGroups[i].Selected == oldRef || s.data.PolicyGroups[i].Selected == oldTag {
-			s.data.PolicyGroups[i].Selected = newRef
-		}
-		for j, ref := range s.data.PolicyGroups[i].MemberRefs {
-			if ref == oldRef || ref == oldTag {
-				s.data.PolicyGroups[i].MemberRefs[j] = newRef
-			}
-		}
-	}
-	for i := range s.data.Rules {
-		if s.data.Rules[i].Outbound == oldRef || s.data.Rules[i].Outbound == oldTag {
-			s.data.Rules[i].Outbound = newRef
-		}
-	}
 }
 
 func (s *Store) DeletePolicyGroup(id int64) error {
@@ -2622,7 +2577,7 @@ func (s *Store) DeletePolicyGroup(id int64) error {
 	if len(s.data.PolicyGroups) == 0 {
 		s.data.Settings.PolicyGroupsEnabled = false
 	}
-	return s.commitLocked(prev)
+	return s.commitRemovalLocked(prev)
 }
 
 func (s *Store) ReorderPolicyGroups(ids []int64) error {
@@ -2685,13 +2640,19 @@ func (s *Store) SelectProfileAndPolicySelection(
 	return s.commitLocked(prev)
 }
 
-// ReplaceSubscriptionFullConfig atomically replaces ONLY the FULL_CONFIG policy groups & rules owned
-// by groupID, preserving user's prior per-group selections across refreshes while leaving user groups/rules untouched.
-func (s *Store) ReplaceSubscriptionFullConfig(
+// ReplaceSubscriptionFullConfig retains the original API for documents with
+// no explicit default target. The compiler infers their fallback as before.
+func (s *Store) ReplaceSubscriptionFullConfig(groupID int64, policyGroups []model.PolicyGroup, rules []model.RoutingRule, hostsJson string) error {
+	return s.ReplaceSubscriptionFullConfigWithFinal(groupID, policyGroups, rules, hostsJson, "")
+}
+
+// ReplaceSubscriptionFullConfigWithFinal replaces a subscription's groups,
+// rules, hosts and final target together, retaining user rules and selections.
+func (s *Store) ReplaceSubscriptionFullConfigWithFinal(
 	groupID int64,
 	policyGroups []model.PolicyGroup,
 	rules []model.RoutingRule,
-	hostsJson string,
+	hostsJson, defaultOutbound string,
 ) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -2763,6 +2724,7 @@ func (s *Store) ReplaceSubscriptionFullConfig(
 	for i := range s.data.Groups {
 		if s.data.Groups[i].ID == groupID {
 			s.data.Groups[i].HostsJson = hostsJson
+			s.data.Groups[i].DefaultOutbound = defaultOutbound
 			break
 		}
 	}
@@ -2892,7 +2854,7 @@ func (s *Store) EffectivePolicyGroupsForSub(groupID int64) ([]model.PolicyGroup,
 }
 
 // EffectiveRoutingForGroup resolves the active RoutingProfile (group-bound override, else global active,
-// else built-in "default") and returns its ordered rules plus default fallback outbound ("proxy" | "direct").
+// else built-in "default") and returns its ordered rules plus fallback target.
 // When policyMode is enabled and groupID is a FULL_CONFIG subscription owning imported rules, those rules take precedence.
 func (s *Store) EffectiveRoutingForGroup(groupID int64, policyMode bool, globalProfileID string) ([]model.RoutingRule, string) {
 	grp, hasGrp := s.GetGroup(groupID)
@@ -2903,6 +2865,11 @@ func (s *Store) EffectiveRoutingForGroup(groupID int64, policyMode bool, globalP
 			if r.OriginGroupId == groupID {
 				owned = append(owned, r)
 			}
+		}
+		// MATCH-only documents are complete policies. Never add the global
+		// profile's rules ahead of an explicit subscription fallback.
+		if grp.DefaultOutbound != "" {
+			return owned, grp.DefaultOutbound
 		}
 		if len(owned) > 0 {
 			return owned, "proxy"

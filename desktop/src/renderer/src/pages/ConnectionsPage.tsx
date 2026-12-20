@@ -16,7 +16,7 @@ import { useAppStore } from '@/store/useAppStore'
 import { formatBytes } from '@/utils/format'
 import { isMacDesktop, macEdition } from '@/utils/identity'
 import { pollWhileVisible } from '@/utils/visibility'
-import { desktopNetwork, type ActiveConnection, type PerAppEntry, type PerAppMatchMode, type RoutingRule } from '@shared/types'
+import { desktopNetwork, subscriptionRules, type ActiveConnection, type PerAppEntry, type PerAppMatchMode, type RoutingRule } from '@shared/types'
 
 // Preserve exact normalized host instead of naively stripping to the last 2 labels
 // (which wrongly produces public/private suffixes like com.br, co.in, or github.io).
@@ -71,7 +71,7 @@ export const ConnectionsPage: React.FC<{ embedded?: boolean }> = ({ embedded = f
   const activeGroup = groups.find((g) => g.id === activeGroupId) || null
   const isFullSub = policyMode && activeGroup?.importMode === 'FULL_CONFIG'
   const activeRuleOriginId = useMemo(() => {
-    if (isFullSub && activeGroup && allRules.some((r) => (r.originGroupId || 0) === activeGroup.id)) {
+    if (isFullSub && activeGroup && subscriptionRules(activeGroup, allRules)) {
       return activeGroup.id
     }
     return 0

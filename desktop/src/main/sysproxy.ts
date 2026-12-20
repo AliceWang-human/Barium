@@ -1,6 +1,6 @@
 import { execFile, execFileSync, type ChildProcess } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import type { CoreStatus, RoutingRule, StateSnapshot, SystemProxyCheck } from '../shared/types'
+import { subscriptionRules, type CoreStatus, type RoutingRule, type StateSnapshot, type SystemProxyCheck } from '../shared/types'
 
 function resolveActiveScopedRules(snap: StateSnapshot): RoutingRule[] {
   const all = snap.rules || []
@@ -25,15 +25,9 @@ function resolveActiveScopedRules(snap: StateSnapshot): RoutingRule[] {
   }
 
   const activeGroup = groups.find((g) => g.id === activeGroupId)
-  if (
-    settings.policyGroupsEnabled &&
-    activeGroup &&
-    (activeGroup.importMode || '').toUpperCase() === 'FULL_CONFIG'
-  ) {
-    const owned = all.filter((r) => (r.originGroupId || 0) === activeGroup.id)
-    if (owned.length > 0) {
-      return owned
-    }
+  if (settings.policyGroupsEnabled) {
+    const owned = subscriptionRules(activeGroup, all)
+    if (owned) return owned
   }
 
   const knownProfileIds = new Set(routingProfiles.map((rp) => (rp.id || '').trim()).filter(Boolean))
@@ -103,6 +97,7 @@ function extractDirectBypassArg(snap: StateSnapshot): string {
       // Stop emitting OS bypass exceptions once an earlier non-direct rule relies on matchers
       // that WinINet/OS proxy exceptions cannot evaluate safely.
       if (
+        r.invert ||
         r.ruleSets?.trim() ||
         r.ports?.trim() ||
         r.network?.trim() ||
@@ -129,6 +124,7 @@ function extractDirectBypassArg(snap: StateSnapshot): string {
       continue
     }
     if (
+      r.invert ||
       r.originGroupId ||
       r.ruleSets?.trim() ||
       r.ports?.trim() ||

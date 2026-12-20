@@ -150,6 +150,9 @@ func (s *Server) macBackupRPC(method string, params json.RawMessage) (any, error
 	defer s.backupMu.Unlock()
 	if method == "backup/export" {
 		raw, err := s.store.ExportBackupJSON()
+		if errors.Is(err, store.ErrReferenced) {
+			return nil, errors.New("backup_missing_node")
+		}
 		if err != nil {
 			return nil, errBackupFailed
 		}

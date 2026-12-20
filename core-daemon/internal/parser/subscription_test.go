@@ -270,3 +270,25 @@ proxies:
 		t.Fatalf("expected merged XhttpExtra preserving sibling fields + headers, got %q", ex)
 	}
 }
+
+func TestSingBoxRouteRefreshSurfacesLossyRuleBeforeUAFallback(t *testing.T) {
+	const valid = `{"outbounds":[{"type":"socks","tag":"A","server":"192.0.2.1","server_port":1080}],
+		"route":{"rules":[{"domain":"first.example","outbound":"A"}]}}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch req.UserAgent() {
+		case "placeholder":
+			_, _ = w.Write([]byte(`{"outbounds":[{"type":"selector","tag":"proxy","outbounds":["missing"]}]}`))
+		case "lossy":
+			_, _ = w.Write([]byte(strings.Replace(valid, `"domain"`, `"source_port":443,"domain"`, 1)))
+		default:
+			_, _ = w.Write([]byte(valid))
+		}
+	}))
+	defer srv.Close()
+	if res, err := FetchSubscriptionForGroup(t.Context(), srv.URL, 0, "placeholder", true, true); err != nil || len(res.Proxies) != 1 {
+		t.Fatalf("expected fallback for placeholder payload: %+v, %v", res, err)
+	}
+	if res, err := FetchSubscriptionForGroup(t.Context(), srv.URL, 0, "lossy", true, true); res != nil || err == nil || !strings.Contains(err.Error(), "rule #1") {
+		t.Fatalf("expected original rule error, got %+v, %v", res, err)
+	}
+}

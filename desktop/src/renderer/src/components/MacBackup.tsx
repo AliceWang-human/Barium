@@ -4,7 +4,7 @@ import { PrismDialog, PrismHairlineDivider, PrismPillButton, PrismSettingRow, Pr
 import { useAppStore } from '@/store/useAppStore'
 import { macText } from '@/utils/macAccess'
 import {
-  validBackupPassword, type BackupCounts, type BackupIssue, type BackupSelection, type MacBackupBridge
+  missingPolicyNodes, validBackupPassword, type BackupCounts, type BackupIssue, type BackupSelection, type MacBackupBridge
 } from '@shared/mac-backup'
 
 type Step = { kind: 'save' } | { kind: 'unlock'; file: BackupSelection } |
@@ -27,6 +27,8 @@ export function MacBackupRows() {
     backup_stale: t('预览已失效，请重新选择文件。', '預覽已失效，請重新選擇檔案。', 'Preview expired. Select the file again.'),
     backup_requires_stopped: t('请先手动停止代理，再恢复备份。', '請先手動停止代理，再還原備份。',
       'Stop the proxy manually before restoring.'),
+    backup_missing_node: t('有节点已失效，请先检查策略组、路由和代理链。', '有節點已失效，請先檢查策略組、路由和代理鏈。',
+      'Missing nodes. Check policy groups, rules and proxy chains before exporting.'),
     backup_failed: t('备份操作失败，请检查文件或核心连接。', '備份操作失敗，請檢查檔案或核心連線。',
       'Backup failed. Check the file and core connection.')
   }
@@ -117,7 +119,14 @@ export function MacBackupRows() {
       const result = await bridge.save(password)
       if (!active.current) return
       close()
-      if (!result.ok) toast(issues[result.error], 'error')
+      if (!result.ok && result.error === 'backup_missing_node') {
+        const { policyGroups, profiles } = useAppStore.getState()
+        const nodes = new Set(profiles.map(p => p.id))
+        const group = policyGroups.find(g => missingPolicyNodes(g, nodes).length)
+        toast(group ? t(`请编辑策略组「${group.tag}」，解除失效节点引用后重试。`,
+          `請編輯策略組「${group.tag}」，解除失效節點引用後再試。`,
+          `Edit policy group “${group.tag}” to remove missing node references and retry.`) : issues[result.error], 'error')
+      } else if (!result.ok) toast(issues[result.error], 'error')
       else if (result.value) toast(t('已保存加密备份', '已儲存加密備份', 'Encrypted backup saved'), 'success')
     })
   }

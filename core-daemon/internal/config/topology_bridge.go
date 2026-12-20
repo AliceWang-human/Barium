@@ -266,6 +266,11 @@ func BuildRuntimeConfigWithScopedTopology(
 	var enabledRules []model.RoutingRule
 	var ruleOutbounds []string
 	if strings.EqualFold(settings.OutboundMode, "RULE") {
+		// The default may be a node outside every selector. Include it in
+		// topology compilation even when no ordinary rule references it.
+		if ref := settings.ResolvedDefaultOutbound; strings.HasPrefix(ref, "node:") || strings.HasPrefix(ref, "pg:") {
+			ruleOutbounds = append(ruleOutbounds, ref)
+		}
 		for _, r := range rules {
 			if !r.Enabled {
 				continue
@@ -613,10 +618,32 @@ func BuildRuntimeConfigWithScopedTopology(
 	}
 
 	finalOutbound := compiled.FinalOutbound
-	if strings.EqualFold(settings.OutboundMode, "RULE") && strings.EqualFold(settings.ResolvedDefaultOutbound, "direct") {
-		finalOutbound = "direct"
-	}
 	if strings.EqualFold(settings.OutboundMode, "RULE") {
+		ref := settings.ResolvedDefaultOutbound
+		switch {
+		case ref == "", strings.EqualFold(ref, "proxy"):
+			// Old subscriptions and local routing profiles keep legacy inference.
+		case strings.EqualFold(ref, "direct"):
+			finalOutbound = "direct"
+		case ref == "block":
+			finalOutbound = "block"
+			if !compiled.NeedsBlock {
+				root["outbounds"] = append(outbounds, map[string]any{"tag": "block", "type": "block"})
+			}
+		case strings.HasPrefix(ref, "pg:"):
+			finalOutbound = compiled.RuleOutboundMap[ref]
+			if finalOutbound == "" || finalOutbound != strings.TrimPrefix(ref, "pg:") {
+				return nil, fmt.Errorf("missing subscription final policy group %q", ref)
+			}
+		case strings.HasPrefix(ref, "node:"):
+			finalOutbound = compiled.RuleOutboundMap[ref]
+			id, ok := compiled.TagToProfileID[finalOutbound]
+			if !ok || ref != fmt.Sprintf("node:%d", id) {
+				return nil, fmt.Errorf("missing subscription final node %q", ref)
+			}
+		default:
+			return nil, fmt.Errorf("invalid subscription final outbound %q", ref)
+		}
 		effectiveRuleMap := compiled.RuleOutboundMap
 		if settings.Tailscale.Enabled && resolvedTsTag != TailscaleEndpointTag {
 			cloned := make(map[string]string, len(compiled.RuleOutboundMap)+1)

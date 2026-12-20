@@ -208,7 +208,7 @@ func ApplyToSingBoxJSON(
 	var warnings []string
 
 	// Collect known outbound tags so override rule targets validate cleanly.
-	knownTags := map[string]bool{"direct": true, "block": true}
+	knownTags := map[string]bool{"direct": true}
 	if obs, ok := root["outbounds"].([]any); ok {
 		for _, item := range obs {
 			if m, ok := item.(map[string]any); ok {
@@ -269,6 +269,12 @@ func ApplyToSingBoxJSON(
 		}
 		routeObj["rules"] = existingRules
 		if appendFinal != "" {
+			if appendFinal == "block" && !knownTags["block"] {
+				// A terminal MATCH cannot use a rule action. Ensure its
+				// outbound exists even if no selector includes a block member.
+				obs, _ := root["outbounds"].([]any)
+				root["outbounds"] = append(obs, map[string]any{"type": "block", "tag": "block"})
+			}
 			routeObj["final"] = appendFinal
 		}
 	}
@@ -437,11 +443,7 @@ func compileRuleLines(
 			case "PROXY":
 				finalOverride = primaryTag
 			case "REJECT", "BLOCK", "REJECT-DROP":
-				if knownTags["block"] {
-					finalOverride = "block"
-				} else {
-					*warnings = append(*warnings, fmt.Sprintf("ignored MATCH reject without block outbound: %q", line))
-				}
+				finalOverride = "block"
 			default:
 				clean := strings.TrimPrefix(t, "pg:")
 				if knownTags[clean] {

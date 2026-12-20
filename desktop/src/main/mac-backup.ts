@@ -101,6 +101,7 @@ interface Selection {
 function issue(error: unknown): BackupIssue {
   switch ((error as Error | null)?.message) {
     case 'backup_invalid': return 'backup_invalid'
+    case 'backup_missing_node': return 'backup_missing_node'
     case 'backup_password': return 'backup_password'
     case 'backup_too_large': return 'backup_too_large'
     case 'backup_stale': return 'backup_stale'

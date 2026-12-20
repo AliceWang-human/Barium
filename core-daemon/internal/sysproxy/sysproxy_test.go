@@ -105,3 +105,15 @@ func TestBuildBypassDomainsRespectsHigherPriorityNonDirectRules(t *testing.T) {
 		t.Fatalf("opaque higher-priority proxy rule must stop later bypasses while preserving earlier ones, got %v", opaqueGot)
 	}
 }
+
+func TestInvertedRulesCannotCreateProxyBypasses(t *testing.T) {
+	rules := []model.RoutingRule{
+		{Enabled: true, Domains: "first.example", Outbound: "direct"},
+		{Enabled: true, Domains: "except.example", Outbound: "direct", Invert: true},
+		{Enabled: true, Domains: "allowed.example", Outbound: "block", Invert: true},
+		{Enabled: true, Domains: "blocked.example", Outbound: "direct"},
+	}
+	if got := ExtractManualDirectBypassDomains(rules); !slices.Equal(got, []string{"first.example"}) {
+		t.Fatalf("system bypass cannot represent negated matchers: %v", got)
+	}
+}

@@ -2249,8 +2249,6 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 	}
 
 	effectiveController := settings.ExternalController
-	effectiveController.SuppressCustom = false
-	effectiveController.Native.SuppressCustom = false
 	if opts.keepClashDegraded && effectiveController.Enabled {
 		effectiveController.Enabled = false
 		effectiveController.SuppressCustom = true
@@ -2274,8 +2272,15 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 		}
 	}
 	controllerWarning := ""
-	if opts.keepClashDegraded || opts.keepNativeDegraded {
+	switch {
+	case opts.keepClashDegraded || opts.keepNativeDegraded:
 		controllerWarning = opts.preservedWarning
+	case effectiveController.SuppressCustom && effectiveController.Native.SuppressCustom:
+		controllerWarning = "Both APIs disabled. Review the saved controller settings."
+	case effectiveController.SuppressCustom:
+		controllerWarning = "Clash API disabled. Review the saved controller settings."
+	case effectiveController.Native.SuppressCustom:
+		controllerWarning = "sing-box API disabled. Review the saved controller settings."
 	}
 	profiles := runtimeProfiles(srcStore, built, activeID, effectiveController.Enabled)
 	modes := s.macModesForStart(srcStore, coreSettings, activeID, built)
@@ -2620,9 +2625,16 @@ func (s *Server) applyStagedRuntimeMutationLocked(
 }
 
 func (s *Server) applyMutationLocked(reason string, stopIfEmpty bool, mutate func(*store.Store) (bool, error)) error {
+	apply := func(view *store.Store) (bool, error) {
+		reload, err := mutate(view)
+		if err != nil {
+			return false, err
+		}
+		return reload, view.ValidateRemovals()
+	}
 	for attempt := 0; attempt < 3; attempt++ {
 		staged, commit := s.store.PrepareSubscription()
-		needReload, err := mutate(staged)
+		needReload, err := apply(staged)
 		if err != nil {
 			return err
 		}
@@ -2669,7 +2681,7 @@ func (s *Server) applyMutationLocked(reason string, stopIfEmpty bool, mutate fun
 		commitErr := commit()
 		for rebase := 0; errors.Is(commitErr, store.ErrStagedRevisionConflict) && rebase < 3; rebase++ {
 			freshStaged, freshCommit := s.store.PrepareSubscription()
-			freshNeedReload, mErr := mutate(freshStaged)
+			freshNeedReload, mErr := apply(freshStaged)
 			if mErr != nil {
 				commitErr = mErr
 				break
@@ -3455,8 +3467,13 @@ func (s *Server) dispatchWithContext(probeCtx context.Context, method string, ra
 		if normHost, err := controller.NormalizeHost(external.Host); err == nil {
 			external.Host = normHost
 		}
-		external.SuppressCustom = false
-		external.Native.SuppressCustom = false
+		// Suppression is daemon-owned. An unrelated edit (including an old
+		// client's snapshot without these fields) must not resurrect a
+		// listener disabled during local settings migration. Successfully
+		// enabling the managed endpoint clears its own suppression.
+		external.SuppressCustom = prev.ExternalController.SuppressCustom && !external.Enabled
+		external.Native.SuppressCustom = prev.ExternalController.Native.SuppressCustom &&
+			!external.Native.Enabled && external.Native.Port == prev.ExternalController.Native.Port
 		candidate.ExternalController = external
 		if policy := model.DesktopNetwork(); policy != nil {
 			// Reject the entire edit before probing sockets or saving any fields.
@@ -3888,6 +3905,14 @@ func (s *Server) dispatchWithContext(probeCtx context.Context, method string, ra
 		if err := json.Unmarshal(rawParams, &p); err != nil {
 			return nil, err
 		}
+		// Validate advanced WireGuard profiles even while disconnected. The
+		// editor exposes only the primary peer, but saves the entire tunnel.
+		if p.Config.Protocol == model.ProtocolWireGuard && (len(p.Config.WgAdditionalPeers) > 0 || len(p.Config.WgAllowedIPs) > 0) {
+			probe, err := config.BuildUrlTestConfig(p.Config, model.AppSettings{})
+			if err != nil || s.engine.CheckConfig(probe) != nil {
+				return nil, fmt.Errorf("invalid WireGuard peer configuration")
+			}
+		}
 		var saved model.ProxyProfile
 		if err := s.applyStagedRuntimeMutation("profile save", func(staged *store.Store) (bool, error) {
 			var err error
@@ -4309,7 +4334,8 @@ func (s *Server) dispatchWithContext(probeCtx context.Context, method string, ra
 			_ = s.store.DeleteGroup(grp.ID)
 			return nil, fmt.Errorf("not a valid Clash/Mihomo YAML or sing-box JSON config")
 		}
-		if mode == "FULL_CONFIG" && pgCount > 0 {
+		grp, _ = s.store.GetGroup(grp.ID)
+		if mode == "FULL_CONFIG" && (pgCount > 0 || ruleCount > 0 || grp.DefaultOutbound != "") {
 			_, _ = s.store.UpdateSettings(func(st *model.AppSettings) {
 				st.PolicyGroupsEnabled = true
 				st.SelectedGroupId = grp.ID
@@ -5514,9 +5540,10 @@ func (s *Server) importSubscriptionURLWithOptions(
 			return nil, fErr
 		}
 		if handled && count > 0 {
+			grp, _ = s.store.GetGroup(grp.ID)
 			_, _ = s.store.UpdateSettings(func(st *model.AppSettings) {
 				st.SelectedGroupId = grp.ID
-				if pgCount > 0 {
+				if pgCount > 0 || ruleCount > 0 || grp.DefaultOutbound != "" {
 					st.PolicyGroupsEnabled = true
 				}
 			})

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"regexp"
 	"strconv"
 	"strings"
@@ -38,6 +39,11 @@ func exportMacBackup(d persistedData) (string, error) {
 	}
 	d.CustomRuleSets = append([]model.RuleSetEntry(nil), d.CustomRuleSets...)
 	if err := validateMacBackup(&d); err != nil {
+		if errors.Is(err, errMacBackupRef) {
+			if deps := removalError(nil, &d); deps != nil {
+				return "", fmt.Errorf("%w: %w", err, deps)
+			}
+		}
 		return "", err
 	}
 	raw, err := json.MarshalIndent(macBackupDocument{d, model.MacPortableSettings(d.Settings)}, "", "  ")

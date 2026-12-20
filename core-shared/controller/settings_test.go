@@ -247,6 +247,37 @@ func TestTransportAndAddressAwareConflicts(t *testing.T) {
 	}
 }
 
+func TestSuppressedControllerConflictsAndOwnership(t *testing.T) {
+	const customClash = `{"experimental":{"clash_api":{"external_controller":"127.0.0.1:9091"}}}`
+	const customNative = `{"services":[{"type":"api","listen":"127.0.0.1","listen_port":9091}]}`
+	for _, native := range []bool{false, true} {
+		cfg := customClash
+		s := Defaults()
+		if native {
+			cfg = customNative
+			s.Native.SuppressCustom = true
+			s.Enabled, s.Port, s.Secret = true, 9091, "clash-test-secret"
+		} else {
+			s.SuppressCustom = true
+			s.Native.Enabled, s.Native.Secret = true, "native-test-secret"
+		}
+		if err := CheckEffectiveConflicts(cfg, s); err != nil {
+			t.Errorf("suppressed override should not conflict with the other API: %v", err)
+		}
+		if IsLoopbackTCPPortHeldBySameKind(cfg, s, 9091, native) {
+			t.Error("suppressed override incorrectly reported as listening")
+		}
+		if native {
+			s.Native.Port++ // Native takeover only removes an API on the same port.
+		} else {
+			s.SuppressCustom = false // A user-disabled controller allows the override.
+		}
+		if CheckEffectiveConflicts(cfg, s) == nil || !IsLoopbackTCPPortHeldBySameKind(cfg, s, 9091, native) {
+			t.Error("active override was ignored")
+		}
+	}
+}
+
 func TestClashCustomHost(t *testing.T) {
 	validHosts := map[string]string{
 		"":                "127.0.0.1",

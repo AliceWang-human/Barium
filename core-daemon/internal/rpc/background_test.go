@@ -2,10 +2,13 @@ package rpc
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,10 +17,16 @@ import (
 
 func TestBackgroundHandoff(t *testing.T) {
 	s := newTestRPCServer(t)
+	var denyRestore atomic.Bool
 	s.sysProxy = &sysProxyDriver{
 		isActive: func() bool { return false },
 		enable:   func(string, int, []string, string) error { return nil },
-		disable:  func(string) error { return nil },
+		disable: func(string) error {
+			if denyRestore.Load() {
+				return errors.New("simulated busy preferences")
+			}
+			return nil
+		},
 	}
 	defer s.Shutdown()
 	s.execPath = filepath.Join(s.dataDir, "test-core")
@@ -35,37 +44,62 @@ func TestBackgroundHandoff(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- s.ServeStdio(daemon, daemon) }()
 
-	call := func(conn net.Conn, method, token string, wantError bool) {
+	// Keep the decoder's buffered bytes between calls. As in the desktop
+	// client, status events can precede the matching exit acknowledgement.
+	readers := make(map[net.Conn]*json.Decoder)
+	nextID := 0
+	call := func(conn net.Conn, method, token string, wantCode int) Response {
 		t.Helper()
 		_ = conn.SetDeadline(time.Now().Add(4 * time.Second))
-		req := Request{JSONRPC: "2.0", ID: 1, Method: method, Token: token}
+		if readers[conn] == nil {
+			readers[conn] = json.NewDecoder(conn)
+		}
+		nextID++
+		req := Request{JSONRPC: "2.0", ID: nextID, Method: method}
+		if token != "" {
+			req.Params, _ = json.Marshal(map[string]string{"token": token})
+		}
 		if err := json.NewEncoder(conn).Encode(req); err != nil {
 			t.Fatal(err)
 		}
-		var response Response
-		if err := json.NewDecoder(conn).Decode(&response); err != nil {
-			t.Fatal(err)
-		}
-		if response.ID != float64(1) || (response.Error != nil) != wantError {
-			t.Fatalf("unexpected result for %s: %v", method, response.Error)
+		for {
+			var frame struct {
+				Response
+				Method string `json:"method"`
+			}
+			if err := readers[conn].Decode(&frame); err != nil {
+				t.Fatalf("%s: %v", method, err)
+			}
+			if frame.ID == nil && frame.Method == "event/coreState" && frame.Error == nil {
+				continue
+			}
+			if frame.ID != float64(nextID) || frame.Method != "" ||
+				(wantCode == 0 && frame.Error != nil) ||
+				(wantCode != 0 && (frame.Error == nil || frame.Error.Code != wantCode)) {
+				t.Fatalf("%s: unexpected frame id=%v method=%q error=%v", method, frame.ID, frame.Method, frame.Error)
+			}
+			if wantCode == 0 && strings.HasPrefix(method, "core/") && frame.Result != true {
+				t.Fatalf("%s: missing affirmative response", method)
+			}
+			return frame.Response
 		}
 	}
-	call(owner, "core/prepareBackground", "", true)
+	call(owner, "core/prepareBackground", "", -32000)
 	s.opMu.Lock()
 	s.state = model.StateRunning
 	s.opMu.Unlock()
-	call(owner, "core/prepareBackground", "", false)
+	call(owner, "core/prepareBackground", "", 0)
 	s.broadcast("event/stats", nil)
-	call(owner, "core/cancelBackground", "", false)
+	call(owner, "core/cancelBackground", "", 0)
 	s.broadcast("event/stats", nil)
 	var event Notification
-	if err := json.NewDecoder(owner).Decode(&event); err != nil || event.Method != "event/stats" {
+	if err := readers[owner].Decode(&event); err != nil || event.Method != "event/stats" {
 		t.Fatal("cancelled handoff did not resume notifications")
 	}
 	if _, err := os.Stat(endpoint); !os.IsNotExist(err) {
 		t.Fatal("cancelled handoff left an endpoint")
 	}
-	call(owner, "core/prepareBackground", "", false)
+	call(owner, "core/prepareBackground", "", 0)
 	raw, err := os.ReadFile(endpoint)
 	if err != nil {
 		t.Fatal(err)
@@ -83,13 +117,30 @@ func TestBackgroundHandoff(t *testing.T) {
 		return c
 	}
 	unknown := dial()
-	call(unknown, "core/exitBackground", "", true)
+	call(unknown, "core/exitBackground", "", -32001)
 	_ = unknown.Close()
 	resumed := dial()
 	defer resumed.Close()
-	call(resumed, "auth", ep.Token, false)
-	call(resumed, "ping", "", false)
-	call(resumed, "core/exitBackground", "", false)
+	auth, _ := call(resumed, "auth", ep.Token, 0).Result.(map[string]any)
+	if auth["ok"] != true || auth["background"] != true || auth["pid"] != float64(ep.PID) {
+		t.Fatal("did not reconnect to the original background owner")
+	}
+	if model.IsMacRelease() {
+		denyRestore.Store(true)
+		rejected := call(resumed, "core/exitBackground", "", -32000)
+		denyRestore.Store(false)
+		if !strings.HasPrefix(rejected.Error.Message, macRestoreFailed) {
+			t.Fatalf("unexpected exit failure: %v", rejected.Error)
+		}
+		if current, err := os.ReadFile(endpoint); err != nil || string(current) != string(raw) {
+			t.Fatal("failed restore retired the background endpoint")
+		}
+	}
+	ping, _ := call(resumed, "ping", "", 0).Result.(map[string]any)
+	if ping["pong"] != true {
+		t.Fatal("background transport unavailable before exit")
+	}
+	call(resumed, "core/exitBackground", "", 0)
 	select {
 	case err := <-done:
 		if err != nil && err != io.EOF {

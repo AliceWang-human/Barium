@@ -537,7 +537,7 @@ export class CoreClient extends EventEmitter {
     // Only a user background listener accepts this RPC. A generic core/stop
     // could stop an installed service if its endpoint was copied by mistake.
     const accepted = await this.sendRawCall<boolean>('core/exitBackground', {}, isMacOS && lab.edition === 'release' ? MAC_STOP_MS : 5000)
-    if (!accepted) throw new Error('Core declined background exit')
+    if (accepted !== true) throw new Error('Core declined background exit')
     this.macLastBackground = null
     this.disconnectTransport(true)
     const path = join(this.dataDir, 'background-endpoint.json')
@@ -1132,7 +1132,11 @@ export class CoreClient extends EventEmitter {
     if (!child) return false
     try {
       const ready = await this.sendRawCall<boolean>('core/prepareBackground', {}, 5000)
-      return ready && !this.shuttingDown && child === this.child
+      if (ready !== true) {
+        this.cancelBackground()
+        return false
+      }
+      return !this.shuttingDown && child === this.child
     } catch {
       this.cancelBackground()
       return false

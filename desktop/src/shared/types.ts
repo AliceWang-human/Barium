@@ -113,6 +113,17 @@ export interface ProxyConfig {
   wgPreSharedKey?: string
   wgLocalAddresses?: string[]
   wgReserved?: number[]
+  wgAllowedIPs?: string[]
+  wgPersistentKeepalive?: number
+  wgAdditionalPeers?: {
+    address: string
+    port: number
+    public_key: string
+    pre_shared_key?: string
+    allowed_ips: string[]
+    persistent_keepalive_interval?: number
+    reserved?: number[]
+  }[]
   wgMtu?: number
   ssrProtocol?: string
   ssrProtocolParam?: string
@@ -211,6 +222,7 @@ export interface ProxyGroup {
   expireMs: number
   orderIndex: number
   importMode?: 'NODES_ONLY' | 'FULL_CONFIG' | string
+  defaultOutbound?: string
   hostsJson?: string
   routingProfileId?: string
 }
@@ -244,9 +256,20 @@ export interface RoutingRule {
   processNames: string
   processPaths: string
   processPathRegexes: string
+  invert?: boolean
+  allowDrop?: boolean
+  rejectMethod?: string
   outbound: 'direct' | 'proxy' | 'block' | string
   originGroupId?: number
   profileId?: string
+}
+
+// An explicit MATCH/final owns the routing scope even without individual
+// rules. An empty array means the policy is complete. Null means inherit.
+export function subscriptionRules(group: ProxyGroup | undefined | null, rules: RoutingRule[]): RoutingRule[] | null {
+  if (!group || group.importMode?.toUpperCase() !== 'FULL_CONFIG') return null
+  const owned = rules.filter(r => r.originGroupId === group.id)
+  return group.defaultOutbound || owned.length > 0 ? owned : null
 }
 
 export interface RoutingProfile {

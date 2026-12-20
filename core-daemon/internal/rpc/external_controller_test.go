@@ -767,11 +767,10 @@ func TestCustomHostColdStartFallbackLiveRejectAndAtomicPortHandoff(t *testing.T)
 	if st.ActiveNativePort != nativePort {
 		t.Fatalf("expected Native API to stay active on %d, got %d", nativePort, st.ActiveNativePort)
 	}
-	if runtime.GOOS == "darwin" {
-		if s.store.Settings().ExternalController.Enabled {
-			t.Fatal("lab retained a non-local listener")
-		}
-	} else if !strings.Contains(strings.ToLower(st.LastError), "clash api disabled") {
+	if runtime.GOOS == "darwin" && s.store.Settings().ExternalController.Enabled {
+		t.Fatal("macOS retained a non-local listener")
+	}
+	if !strings.Contains(strings.ToLower(st.LastError), "clash api disabled") {
 		t.Fatalf("expected clear warning when Clash API degrades, got %q", st.LastError)
 	}
 	if s.store.Settings().ExternalController.Host != staleLanIP {
@@ -832,34 +831,41 @@ func TestCustomHostColdStartFallbackLiveRejectAndAtomicPortHandoff(t *testing.T)
 	}
 }
 
-func TestDegradedControllerSuppressesOverrideAndAllowsUnrelatedReloads(t *testing.T) {
+func degradedControllerTestServer(t *testing.T) *Server {
+	t.Helper()
 	s := newTestRPCServer(t)
 	s.sysProxy = &sysProxyDriver{
 		isActive: func() bool { return false },
 		enable:   func(string, int, []string, string) error { return nil },
 		disable:  func(string) error { return nil },
 	}
-	freePort := func() int {
-		ln, err := net.Listen("tcp4", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		p := ln.Addr().(*net.TCPAddr).Port
-		_ = ln.Close()
-		return p
-	}
-	isListening := func(addr string) bool {
-		conn, err := net.DialTimeout("tcp4", addr, 200*time.Millisecond)
-		if err != nil {
-			return false
-		}
-		_ = conn.Close()
-		return true
-	}
+	return s
+}
 
-	overrideClashPort := freePort()
-	managedClashPort := freePort()
-	nativePort := freePort()
+func freeControllerPort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	return ln.Addr().(*net.TCPAddr).Port
+}
+
+func controllerListening(port int) bool {
+	conn, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", port), 200*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
+func TestDegradedControllerSuppressesOverrideAndAllowsUnrelatedReloads(t *testing.T) {
+	s := degradedControllerTestServer(t)
+	overrideClashPort := freeControllerPort(t)
+	managedClashPort := freeControllerPort(t)
+	nativePort := freeControllerPort(t)
 	staleLanIP := "203.0.113.254"
 
 	patchBytes, _ := json.Marshal(map[string]any{
@@ -896,7 +902,7 @@ func TestDegradedControllerSuppressesOverrideAndAllowsUnrelatedReloads(t *testin
 	if err := s.startCore(); err != nil {
 		t.Fatalf("normal start failed: %v", err)
 	}
-	if isListening(fmt.Sprintf("127.0.0.1:%d", overrideClashPort)) {
+	if controllerListening(overrideClashPort) || !controllerListening(managedClashPort) {
 		t.Fatal("override clash_api port should not be listening while managed Clash API is active")
 	}
 	_ = s.stopCore()
@@ -908,6 +914,18 @@ func TestDegradedControllerSuppressesOverrideAndAllowsUnrelatedReloads(t *testin
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if runtime.GOOS == "darwin" {
+		// Both desktop editions disable non-loopback listeners before bind.
+		// A cold reopen must still distinguish this from a user opt-out.
+		reopened, err := store.Open(s.dataDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		saved := reopened.Settings().ExternalController
+		if saved.Enabled || !saved.SuppressCustom || saved.Host != staleLanIP {
+			t.Fatal("lost managed Clash ownership after disabling an old LAN listener")
+		}
+	}
 	if err := s.startCore(); err != nil {
 		t.Fatalf("degraded cold start failed: %v", err)
 	}
@@ -916,7 +934,7 @@ func TestDegradedControllerSuppressesOverrideAndAllowsUnrelatedReloads(t *testin
 	if st := s.stateSnapshot().Status; st.State != model.StateRunning || st.ActiveClashPort != 0 {
 		t.Fatalf("expected RUNNING with Clash degraded, got %+v", st)
 	}
-	if isListening(fmt.Sprintf("127.0.0.1:%d", overrideClashPort)) {
+	if controllerListening(overrideClashPort) {
 		t.Fatal("degraded managed Clash API unexpectedly resurrected taken-over override clash_api listener")
 	}
 
@@ -924,6 +942,7 @@ func TestDegradedControllerSuppressesOverrideAndAllowsUnrelatedReloads(t *testin
 	// and keep the override listener suppressed.
 	sniffEdit := s.store.Settings()
 	sniffEdit.SniffEnabled = false
+	sniffEdit.ExternalController.SuppressCustom = false // Older clients omit the server-owned marker.
 	sniffParams, _ := json.Marshal(map[string]any{"settings": sniffEdit, "reloadIfRunning": true})
 	if _, err := s.dispatch("settings/update", sniffParams); err != nil {
 		t.Fatalf("toggling SniffEnabled while Clash API is degraded failed: %v", err)
@@ -934,7 +953,7 @@ func TestDegradedControllerSuppressesOverrideAndAllowsUnrelatedReloads(t *testin
 	if st := s.stateSnapshot().Status; st.State != model.StateRunning || st.ActiveClashPort != 0 {
 		t.Fatalf("expected RUNNING with Clash still degraded after Sniff reload, got %+v", st)
 	}
-	if isListening(fmt.Sprintf("127.0.0.1:%d", overrideClashPort)) {
+	if controllerListening(overrideClashPort) {
 		t.Fatal("override clash_api listener resurrected after unrelated Sniff reload")
 	}
 
@@ -951,20 +970,30 @@ func TestDegradedControllerSuppressesOverrideAndAllowsUnrelatedReloads(t *testin
 	if st := s.stateSnapshot().Status; st.State != model.StateRunning || st.ActiveNativePort != nativePort || st.ActiveClashPort != 0 {
 		t.Fatalf("expected Native active on %d with Clash still degraded, got %+v", nativePort, st)
 	}
-	if isListening(fmt.Sprintf("127.0.0.1:%d", overrideClashPort)) {
+	if controllerListening(overrideClashPort) {
 		t.Fatal("override clash_api listener resurrected after enabling Native API")
 	}
 
 	// Step 5: Explicitly editing the degraded Clash API to another invalid IP MUST still reject.
 	badClashEdit := s.store.Settings()
+	badClashEdit.ExternalController.Enabled = true
 	badClashEdit.ExternalController.Host = "203.0.113.253"
 	badClashParams, _ := json.Marshal(map[string]any{"settings": badClashEdit, "reloadIfRunning": true})
-	if _, err := s.dispatch("settings/update", badClashParams); err == nil || !strings.Contains(err.Error(), "controller_host_unavailable:clash:") {
+	_, err := s.dispatch("settings/update", badClashParams)
+	if runtime.GOOS == "darwin" {
+		if err != model.ErrLabLAN {
+			t.Fatalf("non-loopback Clash address must be rejected before bind, got %v", err)
+		}
+	} else if err == nil || !strings.Contains(err.Error(), "controller_host_unavailable:clash:") {
 		t.Fatalf("explicitly editing degraded Clash API to invalid IP must fail with controller_host_unavailable, got: %v", err)
+	}
+	if s.store.Settings().ExternalController.Host != staleLanIP || controllerListening(overrideClashPort) {
+		t.Fatal("rejected edit altered saved host or enabled the override")
 	}
 
 	// Step 6: Restoring a valid Clash IP brings managed Clash API back cleanly, still suppressing override.
 	fixClashEdit := s.store.Settings()
+	fixClashEdit.ExternalController.Enabled = true
 	fixClashEdit.ExternalController.Host = "127.0.0.1"
 	fixClashParams, _ := json.Marshal(map[string]any{"settings": fixClashEdit, "reloadIfRunning": true})
 	if _, err := s.dispatch("settings/update", fixClashParams); err != nil {
@@ -973,7 +1002,7 @@ func TestDegradedControllerSuppressesOverrideAndAllowsUnrelatedReloads(t *testin
 	if st := s.stateSnapshot().Status; st.ActiveClashHost != "127.0.0.1" || st.ActiveClashPort != managedClashPort || st.ActiveNativePort != nativePort {
 		t.Fatalf("unexpected active controllers after restoring valid Clash IP: %+v", st)
 	}
-	if isListening(fmt.Sprintf("127.0.0.1:%d", overrideClashPort)) {
+	if controllerListening(overrideClashPort) || !controllerListening(managedClashPort) {
 		t.Fatal("override clash_api listener should stay suppressed after restoring managed Clash API")
 	}
 
@@ -984,7 +1013,67 @@ func TestDegradedControllerSuppressesOverrideAndAllowsUnrelatedReloads(t *testin
 	if _, err := s.dispatch("settings/update", disableParams); err != nil {
 		t.Fatalf("user disabling managed Clash API failed: %v", err)
 	}
-	if !isListening(fmt.Sprintf("127.0.0.1:%d", overrideClashPort)) {
+	if !controllerListening(overrideClashPort) || controllerListening(managedClashPort) {
 		t.Fatal("user-disabled managed Clash API should allow custom override clash_api listener to run")
+	}
+}
+
+func TestDegradedControllerNativeMigration(t *testing.T) {
+	s := degradedControllerTestServer(t)
+	port := freeControllerPort(t)
+	patch := fmt.Sprintf(`{"services":[{"type":"api","listen":"127.0.0.1","listen_port":%d,"secret":"override-native"}]}`, port)
+	override, _ := json.Marshal(map[string]any{"enabled": true, "jsonMergePatch": patch})
+	if _, err := s.store.UpdateSettings(func(st *model.AppSettings) {
+		st.OutboundMode = "DIRECT"
+		st.PolicyGroupsEnabled = true
+		st.OverrideJson = string(override)
+		st.ExternalController.Native = controller.NativeSettings{Enabled: true, Port: port, Secret: "short"}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := store.Open(s.dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.store = reopened
+	if n := s.store.Settings().ExternalController.Native; n.Enabled || !n.SuppressCustom || n.Port != port {
+		t.Fatal("invalid saved credentials lost ownership of the native API")
+	}
+	if err := s.startCore(); err != nil {
+		t.Fatal(err)
+	}
+	defer s.stopCore()
+	if controllerListening(port) || !strings.Contains(s.stateSnapshot().Status.LastError, "sing-box API disabled") {
+		t.Fatal("invalid saved credentials should suppress the native override and warn the user")
+	}
+	update := func(edit func(*model.AppSettings)) {
+		t.Helper()
+		st := s.store.Settings()
+		edit(&st)
+		params, _ := json.Marshal(map[string]any{"settings": st, "reloadIfRunning": true})
+		if _, err := s.dispatch("settings/update", params); err != nil {
+			t.Fatal(err)
+		}
+	}
+	update(func(st *model.AppSettings) {
+		st.SniffEnabled = !st.SniffEnabled
+		st.ExternalController.Native.SuppressCustom = false
+	})
+	if controllerListening(port) || !s.store.Settings().ExternalController.Native.SuppressCustom {
+		t.Fatal("unrelated edit cleared native suppression")
+	}
+	update(func(st *model.AppSettings) {
+		st.ExternalController.Native.Enabled = true
+		st.ExternalController.Native.Secret = "valid-native-secret"
+	})
+	if !controllerListening(port) || s.stateSnapshot().Status.ActiveNativePort != port || s.store.Settings().ExternalController.Native.SuppressCustom {
+		t.Fatal("valid credentials did not restore the managed native API")
+	}
+	update(func(st *model.AppSettings) {
+		st.ExternalController.Native.Enabled = false
+		st.ExternalController.Native.SuppressCustom = true // Ignore forged or stale client state.
+	})
+	if !controllerListening(port) || s.stateSnapshot().Status.ActiveNativePort != 0 || s.store.Settings().ExternalController.Native.SuppressCustom {
+		t.Fatal("explicit user opt-out did not restore the native override")
 	}
 }

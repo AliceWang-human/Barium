@@ -7,6 +7,9 @@ const vm = require('node:vm')
 const ts = require('typescript')
 
 // Load the real queue, but never spawn a helper or touch the developer's proxy.
+const types = {}
+const shared = readFileSync(join(__dirname, '../src/shared/types.ts'), 'utf8')
+vm.runInNewContext(ts.transpile(shared, { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }), { exports: types })
 const source = readFileSync(join(__dirname, '../src/main/sysproxy.ts'), 'utf8')
 const script = new vm.Script(ts.transpile(source, { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }))
 const target = '127.0.0.1:7890'
@@ -32,6 +35,7 @@ function fixture() {
     exports: {},
     process: { platform: 'win32' },
     require(id) {
+      if (id === '../shared/types') return types
       if (id === 'node:child_process') return child
       if (id === 'node:fs') return { existsSync: () => true }
       throw new Error(id)
@@ -547,4 +551,36 @@ test('explicit --set-sysproxy retries preserve --set-sysproxy instead of downgra
   assert.equal(proxy.state, 'ACTIVE')
   assert.equal(states.includes('EXTERNAL'), false)
   assert.equal(timers.size, 0)
+})
+
+test('inverted matchers cannot create or expose a global bypass in the fallback rule path', async () => {
+  const { proxy, calls } = fixture()
+  proxy.forceResync({
+    ...on,
+    rules: [
+      { enabled: true, outbound: 'direct', domains: 'first.example' },
+      { enabled: true, outbound: 'direct', domains: 'except.example', invert: true },
+      { enabled: true, outbound: 'block', domains: 'allowed.example', invert: true },
+      { enabled: true, outbound: 'direct', domains: 'blocked.example' }
+    ]
+  })
+  await flush()
+  assert.deepEqual(calls, [['--sync-sysproxy', target, '--sysproxy-bypass', 'first.example']])
+})
+
+test('a final-only subscription cannot inherit global exceptions through the fallback rule path', async () => {
+  for (const [defaultOutbound, expected] of [
+    ['direct', []], ['block', []], ['pg:Pool', []], ['node:7', []],
+    [undefined, ['--sysproxy-bypass', 'global.example']]
+  ]) {
+    const { proxy, calls } = fixture()
+    proxy.forceResync({
+      ...on,
+      settings: { ...on.settings, policyGroupsEnabled: true, selectedGroupId: 8 },
+      groups: [{ id: 8, importMode: 'FULL_CONFIG', defaultOutbound }],
+      rules: [{ enabled: true, outbound: 'direct', domains: 'global.example' }]
+    })
+    await flush()
+    assert.deepEqual(calls, [['--sync-sysproxy', target, ...expected]])
+  }
 })

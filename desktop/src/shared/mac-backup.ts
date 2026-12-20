@@ -1,3 +1,14 @@
+import type { PolicyGroup } from './types'
+
+// Old stores can contain a pinned node or a remembered selection which
+// disappeared before reference checks were introduced.
+export function missingPolicyNodes(group: PolicyGroup, nodes: Set<number>): string[] {
+  return [...new Set([...(group.memberRefs ?? []), group.selected].filter(ref => {
+    const match = /^node[:_](\d+)$/.exec(ref?.trim())
+    return match && !nodes.has(Number(match[1]))
+  }))]
+}
+
 // Count Unicode code points as the core does. Never trim a valid passphrase.
 export function validBackupPassword(value: unknown): value is string {
   return typeof value === 'string' && value.length <= 1024 && Array.from(value).length >= 12 &&
@@ -18,7 +29,7 @@ export interface BackupCounts {
 }
 
 export type BackupIssue = 'backup_invalid' | 'backup_password' | 'backup_too_large' |
-  'backup_stale' | 'backup_requires_stopped' | 'backup_failed'
+  'backup_stale' | 'backup_requires_stopped' | 'backup_missing_node' | 'backup_failed'
 
 export type BackupResult<T> = { ok: true; value: T } | { ok: false; error: BackupIssue }
 

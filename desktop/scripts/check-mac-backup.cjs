@@ -60,6 +60,16 @@ async function withCore(info, test) {
     // A disposable release cannot authorize a system service. Verify refusal
     // separately and give each device a distinct, non-default local setting.
     if (info === release) {
+      const fresh = await rpc('state/get')
+      assert.equal(fresh.status.state, 'STOPPED')
+      assert(!fresh.status.systemProxyActive && !fresh.status.tunActive && !fresh.status.proxyRecoveryPending)
+      assert.equal(fresh.settings.systemProxyEnabled, true)
+      const disabled = await rpc('settings/update', {
+        fields: ['systemProxyEnabled'], settings: { systemProxyEnabled: false }
+      })
+      assert.equal(disabled.settings.systemProxyEnabled, false)
+      assert.equal(disabled.status.state, 'STOPPED')
+      assert(!disabled.status.systemProxyActive && !disabled.status.tunActive)
       await rpc('settings/update', { fields: ['systemProxyEnabled'], settings: { systemProxyEnabled: true } },
         'mac_network_service_required')
     }

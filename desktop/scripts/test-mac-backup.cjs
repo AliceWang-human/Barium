@@ -216,7 +216,7 @@ test('core errors are reduced to fixed codes and an interrupted preview cannot b
   assert.equal((await f.backup.confirm(id)).error, 'backup_stale')
 })
 
-function renderer(page = 'MacBackupRows', mac = true, lang = 'EN') {
+function renderer(page = 'MacBackupRows', mac = true, lang = 'EN', props = {}) {
   const slots = [], nodes = [], calls = [], notices = [], changes = []
   const state = {
     settings: { language: lang, syncProvider: 'WEBDAV', webdavUrl: 'https://test.invalid/path/', webdavUsername: 'test',
@@ -261,13 +261,14 @@ function renderer(page = 'MacBackupRows', mac = true, lang = 'EN') {
     '@/utils/macAccess': load('renderer/src/utils/macAccess.ts', { '@shared/types': {}, '@/utils/identity': identity }),
     '@/store/useAppStore': { useAppStore: Object.assign(fn => fn(state), { getState: () => state }) },
     '@/i18n/strings': load('renderer/src/i18n/strings.ts'),
-    '@/prism/PrismKit': prism, '@/prism/HacIcon': prism, '@/prism/PrismLayout': prism
+    '@/prism/PrismKit': prism, '@/prism/HacIcon': prism, '@/prism/PrismLayout': prism, '@/prism/PrismGridRows': prism
   }
-  const file = page === 'CloudSyncPage' ? 'pages/CloudSyncPage' : 'components/MacBackup'
-  const Component = load('renderer/src/' + file + '.tsx', modules, { window: { hacbox } })[page]
+  const file = page === 'CloudSyncPage' ? 'pages/CloudSyncPage' :
+    page === 'PolicyGroupEditorDialog' ? 'components/PolicyGroupsPanel' : 'components/MacBackup'
+  const Component = load('renderer/src/' + file + '.tsx', modules, { window: { hacbox }, structuredClone })[page]
   function render() {
     index = nodes.length = 0
-    Component({})
+    Component(props)
     return nodes.flatMap(n => [n.title, n.children]).filter(v => typeof v === 'string').join(' ')
   }
   render()
@@ -587,4 +588,65 @@ test('a failed unlock clears the password and displays only a localized, retryab
   assert.equal(f.fields()[0].value, '')
   f.fields()[0].onChange('retry')
   assert.doesNotMatch(f.render(), /Incorrect password/)
+})
+
+test('legacy missing policy nodes are identified locally without changing the store or exposing backup data', async t => {
+  const f = electron(t)
+  f.core.call = async () => { throw new Error('backup_missing_node') }
+  assert.deepEqual(plain(await f.backup.save(password)), { ok: false, error: 'backup_missing_node' })
+  const group = { id: 5, tag: 'Media', selected: 'node_44', memberRefs: ['node:3', 'node:44', 'node:44', 'direct', 'pg:Other'] }
+  const original = plain(group)
+  assert.deepEqual(plain(shared.missingPolicyNodes(group, new Set([3]))), ['node:44', 'node_44'])
+  const view = renderer()
+  view.state.policyGroups = [group]
+  view.state.profiles = [{ id: 3 }]
+  view.bridge.save = async () => ({ ok: false, error: 'backup_missing_node' })
+  view.row('Export encrypted backup').onClick()
+  view.render()
+  view.fields().forEach(field => field.onChange(password))
+  view.render()
+  view.submit()
+  await view.tick()
+  assert.match(view.notices[0], /Edit policy group.*Media/)
+  assert.deepEqual(group, original)
+})
+
+test('blocked deletes show local policy names and keep the current snapshot', async () => {
+  const mocks = {
+    '@/utils/identity': { isMacDesktop: true, macEdition: 'release' }, '@shared/types': load('shared/types.ts'),
+    zustand: require('zustand'), '@/i18n/strings': load('renderer/src/i18n/strings.ts')
+  }
+  mocks['@/utils/macAccess'] = load('renderer/src/utils/macAccess.ts', mocks)
+  const hacbox = { rpc: async () => { throw new Error('rebind or remove dependent references first: node:3 in policy member 5') } }
+  const { useAppStore } = load('renderer/src/store/useAppStore.ts', mocks, {
+    window: { hacbox }, setTimeout: () => 0
+  })
+  useAppStore.setState({
+    settings: { language: 'ZH_CN' }, groups: [{ id: 2, name: 'Home' }], profiles: [{ id: 3 }],
+    policyGroups: [{ id: 5, originGroupId: 2, tag: 'Media' }]
+  })
+  const state = useAppStore.getState
+  await state().deleteProfile(3)
+  await state().deleteGroup(2)
+  assert.equal(state().toasts.length, 2)
+  for (const toast of state().toasts) assert.match(toast.message, /重新绑定.*策略组 Home \/ Media/)
+  assert.equal(state().profiles[0].id, 3)
+  assert.equal(state().groups[0].id, 2)
+})
+
+test('repairing legacy pins is explicit and preserves valid members until save', async () => {
+  const initial = { id: 9, tag: 'Media', type: 'selector', selected: 'node_44', memberRefs: ['node:3', 'node:44', 'direct'] }
+  let saved
+  const f = renderer('PolicyGroupEditorDialog', true, 'EN', {
+    initial, allPolicyGroups: [initial], subscriptionGroups: [], profiles: [{ id: 3 }], isEnglish: true,
+    onSave(group) { saved = plain(group); return true }, onClose() {}
+  })
+  assert.match(f.render(), /Remove these references/)
+  f.nodes.find(n => n.children === 'Remove these references').onClick()
+  assert.doesNotMatch(f.render(), /Remove these references/)
+  assert.equal(saved, undefined)
+  await f.submit()
+  assert.deepEqual(saved.memberRefs, ['node:3', 'direct'])
+  assert.equal(saved.selected, '')
+  assert.deepEqual(initial.memberRefs, ['node:3', 'node:44', 'direct'])
 })

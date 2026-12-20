@@ -319,6 +319,35 @@ class LogRingBuffer {
   }
 }
 
+// The core reports IDs only. Look up display names locally, without sending
+// subscription names or addresses through error logs.
+function referenceIssue(message: string, state: AppStoreState): string | null {
+  if (!message.startsWith('rebind or remove dependent references first:') && !message.startsWith('policy rename would ')) return null
+  const t = macText(state.settings?.language)
+  const hint = message.startsWith('policy rename')
+    ? t('此名称会改变已有引用，请换一个名称。', '此名稱會改變既有引用，請換一個名稱。', 'This name would redirect existing references. Choose another name.')
+    : t('请先解除或重新绑定引用。', '請先解除或重新綁定引用。', 'Remove or rebind the references first.')
+  const refs = new Set<string>()
+  for (const [, kind, key] of message.matchAll(/(policy member|policy selection|policy source|subscription default|rule|detour|chain|override group) (\d+)/g)) {
+    const id = Number(key)
+    if (kind.startsWith('policy ')) {
+      const g = state.policyGroups.find(g => g.id === id)
+      const owner = state.groups.find(sub => sub.id === g?.originGroupId)?.name
+      refs.add(t('策略组', '策略組', 'Policy group') + ' ' + (owner ? owner + ' / ' : '') + (g?.tag || key))
+    } else if (kind === 'rule') {
+      refs.add(t('规则', '規則', 'Rule') + ' ' + (state.rules.find(r => r.id === id)?.name || key))
+    } else if (kind === 'subscription default') {
+      refs.add(t('订阅默认出口', '訂閱預設出口', 'Subscription default') + ' ' + (state.groups.find(g => g.id === id)?.name || key))
+    } else if (kind === 'override group') {
+      refs.add(t('覆写', '覆寫', 'Override') + ' ' + key)
+    } else {
+      refs.add(t('节点', '節點', 'Node') + ' ' + (state.profiles.find(p => p.id === id)?.name || key))
+    }
+    if (refs.size >= 3) break
+  }
+  return [hint, ...refs].join(' ')
+}
+
 let toastSeq = 1
 let eventsBound = false
 let logSubscriberCount = 0
@@ -772,7 +801,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const cleaned = String(message || '').replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/i, '').trim()
     const language = get().settings?.language
     const text = tone === 'error'
-      ? macStateError(cleaned, language) ?? macNetworkError(cleaned || message, language)
+      ? referenceIssue(cleaned, get()) ?? macStateError(cleaned, language) ?? macNetworkError(cleaned || message, language)
       : cleaned || message
     set((s) => ({ toasts: [...s.toasts.slice(-3), { id, message: text, tone }] }))
     setTimeout(() => {
@@ -1380,8 +1409,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   deleteGroup: async (groupId) => {
-    const snap = await window.hacbox.rpc<StateSnapshot>('group/delete', { groupId })
-    get().applySnapshot(snap)
+    try {
+      const snap = await window.hacbox.rpc<StateSnapshot>('group/delete', { groupId })
+      get().applySnapshot(snap)
+    } catch (err) {
+      get().toast((err as Error).message, 'error')
+    }
   },
 
   refreshAllSubscriptions: async () => {

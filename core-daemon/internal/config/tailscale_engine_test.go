@@ -44,9 +44,7 @@ func TestTailscaleSingBoxEngineValidation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("BuildRuntimeConfig failed: %v", err)
 		}
-		if err := eng.CheckConfig(raw); err != nil {
-			t.Fatalf("real sing-box CheckConfig rejected Tailscale config: %v\n%s", err, raw)
-		}
+		checkDesktopConfig(t, eng, raw, settings)
 		urlTestJSON, err := config.BuildBatchUrlTestConfig([]model.ProxyProfile{{ID: 1, Config: cfg}}, settings)
 		if err != nil {
 			t.Fatalf("BuildBatchUrlTestConfig failed: %v", err)

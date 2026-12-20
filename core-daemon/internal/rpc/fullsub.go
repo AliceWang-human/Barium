@@ -107,38 +107,15 @@ func fullConfigArtifactsEqual(
 			return false
 		}
 	}
-	type ruleCmp struct {
-		Name           string `json:"name"`
-		Enabled        bool   `json:"enabled"`
-		Domains        string `json:"domains"`
-		DomainSuffixes string `json:"domainSuffixes"`
-		DomainKeywords string `json:"domainKeywords"`
-		IpCidrs        string `json:"ipCidrs"`
-		Ports          string `json:"ports"`
-		ProcessNames   string `json:"processNames"`
-		Packages       string `json:"packages"`
-		Network        string `json:"network"`
-		RuleSets       string `json:"ruleSets"`
-		Outbound       string `json:"outbound"`
+	// Compare all policy fields, excluding only storage metadata. Otherwise a
+	// refresh changing just one condition may be incorrectly treated as a no-op.
+	normalizeRule := func(r model.RoutingRule) model.RoutingRule {
+		r.ID, r.OrderIndex, r.OriginGroupId = 0, 0, 0
+		r.ProfileID, r.UserManaged = "", false
+		return r
 	}
 	for i := range existingRules {
-		a, errA := json.Marshal(ruleCmp{
-			Name: existingRules[i].Name, Enabled: existingRules[i].Enabled,
-			Domains: existingRules[i].Domains, DomainSuffixes: existingRules[i].DomainSuffixes,
-			DomainKeywords: existingRules[i].DomainKeywords, IpCidrs: existingRules[i].IpCidrs,
-			Ports: existingRules[i].Ports, ProcessNames: existingRules[i].ProcessNames,
-			Packages: existingRules[i].Packages, Network: existingRules[i].Network,
-			RuleSets: existingRules[i].RuleSets, Outbound: existingRules[i].Outbound,
-		})
-		b, errB := json.Marshal(ruleCmp{
-			Name: incomingRules[i].Name, Enabled: incomingRules[i].Enabled,
-			Domains: incomingRules[i].Domains, DomainSuffixes: incomingRules[i].DomainSuffixes,
-			DomainKeywords: incomingRules[i].DomainKeywords, IpCidrs: incomingRules[i].IpCidrs,
-			Ports: incomingRules[i].Ports, ProcessNames: incomingRules[i].ProcessNames,
-			Packages: incomingRules[i].Packages, Network: incomingRules[i].Network,
-			RuleSets: incomingRules[i].RuleSets, Outbound: incomingRules[i].Outbound,
-		})
-		if errA != nil || errB != nil || string(a) != string(b) {
+		if normalizeRule(existingRules[i]) != normalizeRule(incomingRules[i]) {
 			return false
 		}
 	}
@@ -167,7 +144,11 @@ func (s *Server) applyFullSubscriptionWithPublisher(
 	ctx context.Context, grp model.ProxyGroup, rawBody string, proxyPort int, isRefresh bool,
 	verifyBeforeWrite func() error, publish subscriptionPublisher,
 ) (int, int, int, []string, bool, error) {
-	bundle, err := subscription.ParseFullConfig(rawBody)
+	parseConfig := subscription.ParseFullConfig
+	if strings.EqualFold(grp.ImportMode, "NODES_ONLY") {
+		parseConfig = subscription.ParseNodesConfig
+	}
+	bundle, err := parseConfig(rawBody)
 	// A fallback User-Agent may return a plain link list instead of the full
 	// policy document. Never discard existing routes on a format change.
 	if isRefresh && (err == nil || err == subscription.ErrNotFullConfig) && !bundle.HasFullConfig() && s.hasSubscriptionPolicies(grp) {
@@ -304,7 +285,11 @@ func (s *Server) applyFullSubscriptionWithPublisher(
 					ownedRules = append(ownedRules, r)
 				}
 			}
-			if fullConfigArtifactsEqual(ownedPGs, candPGs, ownedRules, candRules, grp.HostsJson, candHosts) {
+			candFinal, err := importedFinalTarget(grp, bundle, groupTags, existingNameToID)
+			if err != nil {
+				return 0, 0, 0, bundle.Warnings, true, err
+			}
+			if grp.DefaultOutbound == candFinal && fullConfigArtifactsEqual(ownedPGs, candPGs, ownedRules, candRules, grp.HostsJson, candHosts) {
 				return len(existingProfiles), len(ownedPGs), len(ownedRules), bundle.Warnings, true, nil
 			}
 		}
@@ -351,6 +336,10 @@ func (s *Server) applyFullSubscriptionWithPublisher(
 	importedPGs := buildImportedPolicyGroups(grp.ID, bundle.PolicyGroups, groupTags, nameToID, added)
 	importedRules := buildImportedRules(grp.ID, bundle.Rules, groupTags, nameToID)
 	hostsJson := marshalHostsJSON(bundle.Hosts)
+	final, err := importedFinalTarget(grp, bundle, groupTags, nameToID)
+	if err != nil {
+		return 0, 0, 0, bundle.Warnings, true, err
+	}
 
 	prevSubSelected := make(map[string]string)
 	if isRefresh {
@@ -361,7 +350,7 @@ func (s *Server) applyFullSubscriptionWithPublisher(
 		}
 	}
 
-	if err := candidate.ReplaceSubscriptionFullConfig(grp.ID, importedPGs, importedRules, hostsJson); err != nil {
+	if err := candidate.ReplaceSubscriptionFullConfigWithFinal(grp.ID, importedPGs, importedRules, hostsJson, final); err != nil {
 		return len(added), 0, 0, bundle.Warnings, true, err
 	}
 	if isRefresh {
@@ -397,6 +386,9 @@ func (s *Server) applyFullSubscriptionWithPublisher(
 // Validate before publishing remapped IDs, including when the daemon is stopped.
 // CheckConfig creates the actual outbounds without starting listeners or dialing.
 func (s *Server) validateSubscriptionCandidate(view *store.Store, groupID int64, profiles []model.ProxyProfile) error {
+	if err := view.ValidateRemovals(); err != nil {
+		return err
+	}
 	settings := view.Settings()
 	chosen, ok := store.PickDefaultProfile(profiles, settings.SelectedProfileId)
 	if !ok {
@@ -423,7 +415,7 @@ func (s *Server) validateSubscriptionCandidate(view *store.Store, groupID int64,
 }
 
 func (s *Server) hasSubscriptionPolicies(grp model.ProxyGroup) bool {
-	if strings.TrimSpace(grp.HostsJson) != "" {
+	if grp.DefaultOutbound != "" || strings.TrimSpace(grp.HostsJson) != "" {
 		return true
 	}
 	for _, pg := range s.store.PolicyGroups() {
@@ -657,6 +649,26 @@ func validateRefreshDetourStability(
 	return nil
 }
 
+// Resolve after provider expansion and ID assignment. External documents may
+// name nodes but must not inject references to IDs owned by another subscription.
+func importedFinalTarget(grp model.ProxyGroup, bundle *subscription.ParsedBundle, groups map[string]bool, nodes map[string]int64) (string, error) {
+	raw := strings.TrimSpace(bundle.FinalOutbound)
+	if raw == "" || !strings.EqualFold(grp.ImportMode, "FULL_CONFIG") {
+		return "", nil
+	}
+	switch strings.ToUpper(raw) {
+	case "DIRECT", "PASS", "REJECT", "REJECT-DROP", "BLOCK":
+		return subscription.NormalizeTargetRef(raw, nil, nil), nil
+	}
+	if groups[raw] {
+		return "pg:" + raw, nil
+	}
+	if id := nodes[raw]; id > 0 {
+		return fmt.Sprintf("node:%d", id), nil
+	}
+	return "", fmt.Errorf("unknown subscription final outbound %q", raw)
+}
+
 func buildImportedPolicyGroups(
 	groupID int64,
 	parsed []subscription.ParsedPolicyGroup,
@@ -730,21 +742,31 @@ func buildImportedRules(
 	importedRules := make([]model.RoutingRule, 0, len(parsed))
 	for i, r := range parsed {
 		target := subscription.NormalizeTargetRef(r.Outbound, groupTags, nameToID)
+		processNames := r.ProcessNames
+		if processNames == "" {
+			// Clash PROCESS-NAME still uses the shared legacy Packages field.
+			processNames = r.Packages
+		}
 		importedRules = append(importedRules, model.RoutingRule{
-			Name:           r.Name,
-			Enabled:        r.Enabled,
-			OrderIndex:     i,
-			Domains:        r.Domains,
-			DomainSuffixes: r.DomainSuffixes,
-			DomainKeywords: r.DomainKeywords,
-			IpCidrs:        r.IpCidrs,
-			Ports:          r.Ports,
-			ProcessNames:   r.Packages,
-			Packages:       r.Packages,
-			Network:        r.Network,
-			RuleSets:       r.RuleSets,
-			Outbound:       target,
-			OriginGroupId:  groupID,
+			Name:               r.Name,
+			Enabled:            r.Enabled,
+			OrderIndex:         i,
+			Domains:            r.Domains,
+			DomainSuffixes:     r.DomainSuffixes,
+			DomainKeywords:     r.DomainKeywords,
+			IpCidrs:            r.IpCidrs,
+			Ports:              r.Ports,
+			ProcessNames:       processNames,
+			ProcessPaths:       r.ProcessPaths,
+			ProcessPathRegexes: r.ProcessPathRegexes,
+			Invert:             r.Invert,
+			AllowDrop:          r.AllowDrop,
+			RejectMethod:       r.RejectMethod,
+			Packages:           r.Packages,
+			Network:            r.Network,
+			RuleSets:           r.RuleSets,
+			Outbound:           target,
+			OriginGroupId:      groupID,
 		})
 	}
 	return importedRules

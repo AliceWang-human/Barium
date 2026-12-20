@@ -108,18 +108,21 @@ type ProxyConfig struct {
 	SshHostKey              []string `json:"sshHostKey,omitempty"`
 	SshClientVersion        string   `json:"sshClientVersion,omitempty"`
 	// Snell
-	SnellUserKey      string   `json:"snellUserKey,omitempty"`
-	SnellReuse        bool     `json:"snellReuse,omitempty"`
-	SnellMode         string   `json:"snellMode,omitempty"`
-	CongestionControl string   `json:"congestionControl,omitempty"`
-	UdpRelayMode      string   `json:"udpRelayMode,omitempty"`
-	ZeroRttHandshake  bool     `json:"zeroRttHandshake,omitempty"`
-	WgPrivateKey      string   `json:"wgPrivateKey,omitempty"`
-	WgPeerPublicKey   string   `json:"wgPeerPublicKey,omitempty"`
-	WgPreSharedKey    string   `json:"wgPreSharedKey,omitempty"`
-	WgLocalAddresses  []string `json:"wgLocalAddresses,omitempty"`
-	WgReserved        []int    `json:"wgReserved,omitempty"`
-	WgMtu             int      `json:"wgMtu,omitempty"`
+	SnellUserKey          string          `json:"snellUserKey,omitempty"`
+	SnellReuse            bool            `json:"snellReuse,omitempty"`
+	SnellMode             string          `json:"snellMode,omitempty"`
+	CongestionControl     string          `json:"congestionControl,omitempty"`
+	UdpRelayMode          string          `json:"udpRelayMode,omitempty"`
+	ZeroRttHandshake      bool            `json:"zeroRttHandshake,omitempty"`
+	WgPrivateKey          string          `json:"wgPrivateKey,omitempty"`
+	WgPeerPublicKey       string          `json:"wgPeerPublicKey,omitempty"`
+	WgPreSharedKey        string          `json:"wgPreSharedKey,omitempty"`
+	WgLocalAddresses      []string        `json:"wgLocalAddresses,omitempty"`
+	WgReserved            []int           `json:"wgReserved,omitempty"`
+	WgAllowedIPs          []string        `json:"wgAllowedIPs,omitempty"`
+	WgPersistentKeepalive uint16          `json:"wgPersistentKeepalive,omitempty"`
+	WgAdditionalPeers     []WireGuardPeer `json:"wgAdditionalPeers,omitempty"`
+	WgMtu                 int             `json:"wgMtu,omitempty"`
 	// ShadowsocksR (SSR)
 	SsrProtocol      string `json:"ssrProtocol,omitempty"`
 	SsrProtocolParam string `json:"ssrProtocolParam,omitempty"`
@@ -1923,23 +1926,58 @@ func (st *compilerState) registerNodeDns(c ProxyConfig) string {
 	return tag
 }
 
+// WireGuardPeer stores additional peers in sing-box field order. The first
+// peer uses the existing editable server and key fields, without a second
+// copy that could override edits or become stale after a subscription refresh.
+type WireGuardPeer struct {
+	Address             string   `json:"address"`
+	Port                int      `json:"port"`
+	PublicKey           string   `json:"public_key"`
+	PreSharedKey        string   `json:"pre_shared_key,omitempty"`
+	AllowedIPs          []string `json:"allowed_ips"`
+	PersistentKeepalive uint16   `json:"persistent_keepalive_interval,omitempty"`
+	Reserved            []int    `json:"reserved,omitempty"`
+}
+
+func (p WireGuardPeer) endpointFields() map[string]any {
+	peer := map[string]any{
+		"address":     p.Address,
+		"port":        p.Port,
+		"public_key":  p.PublicKey,
+		"allowed_ips": p.AllowedIPs,
+	}
+	if p.PreSharedKey != "" {
+		peer["pre_shared_key"] = p.PreSharedKey
+	}
+	if len(p.Reserved) > 0 {
+		peer["reserved"] = p.Reserved
+	}
+	if p.PersistentKeepalive > 0 {
+		peer["persistent_keepalive_interval"] = p.PersistentKeepalive
+	}
+	return peer
+}
+
 // BuildWireGuardEndpoint constructs a sing-box v1.13+ WireGuard endpoint object with optional detour.
 func BuildWireGuardEndpoint(c ProxyConfig, tag, detourTag string) map[string]any {
 	addrs := c.WgLocalAddresses
 	if len(addrs) == 0 {
 		addrs = []string{"10.0.0.2/32"}
 	}
-	peer := map[string]any{
-		"address":     c.Server,
-		"port":        c.ServerPort,
-		"public_key":  c.WgPeerPublicKey,
-		"allowed_ips": []string{"0.0.0.0/0", "::/0"},
+	first := WireGuardPeer{
+		Address: c.Server, Port: c.ServerPort,
+		PublicKey: c.WgPeerPublicKey, PreSharedKey: c.WgPreSharedKey,
+		AllowedIPs: c.WgAllowedIPs, Reserved: c.WgReserved,
+		PersistentKeepalive: c.WgPersistentKeepalive,
 	}
-	if c.WgPreSharedKey != "" {
-		peer["pre_shared_key"] = c.WgPreSharedKey
+	// Legacy and manually created single-peer profiles have no allowlist.
+	// Never synthesize default routes for any member of a multi-peer tunnel.
+	if len(first.AllowedIPs) == 0 && len(c.WgAdditionalPeers) == 0 {
+		first.AllowedIPs = []string{"0.0.0.0/0", "::/0"}
 	}
-	if len(c.WgReserved) == 3 {
-		peer["reserved"] = c.WgReserved
+	peers := []any{first.endpointFields()}
+	for _, peer := range c.WgAdditionalPeers {
+		peers = append(peers, peer.endpointFields())
 	}
 	ep := map[string]any{
 		"type":        "wireguard",
@@ -1947,7 +1985,7 @@ func BuildWireGuardEndpoint(c ProxyConfig, tag, detourTag string) map[string]any
 		"mtu":         clampInt(c.WgMtu, 1280, 1500),
 		"address":     addrs,
 		"private_key": c.WgPrivateKey,
-		"peers":       []any{peer},
+		"peers":       peers,
 	}
 	if len(c.WgAmnezia) > 0 {
 		ep["type"] = "amneziawg"

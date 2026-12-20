@@ -60,6 +60,10 @@ try {
     fs.writeFileSync(path.join(dir, 'hacbox-state.json'), name)
     assert.throws(() => run(dir, ['--stdio']), e => /own application support directory/.test(String(e.stderr)))
   }
+  // The release preselects system proxy on first launch. request() also
+  // verifies that this preference has not activated either network mode.
+  assert.equal(request(), true)
+  assert.equal(request({ systemProxyEnabled: false }), false)
   assert.equal(request(), false)
   for (const flag of ['--set-sysproxy', '--sync-sysproxy']) {
     assert.throws(() => run(profile, [flag, '127.0.0.1:17891']), e => /running application/.test(String(e.stderr)))
