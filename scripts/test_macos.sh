@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Offline regression for the Mac core and renderer. Never launch an installed app.
+set -euo pipefail
+[[ "$(uname -s)" == Darwin && "$EUID" != 0 ]] || exit 1
+cd "$(dirname "$0")/.."
+export GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0
+export GOMODCACHE="$(go env GOMODCACHE)" GOCACHE="$(go env GOCACHE)"
+scratch="$(mktemp -d /private/tmp/barium-offline-tests.XXXXXXXX)"
+trap 'rm -rf -- "$scratch"' EXIT
+export HOME="$scratch/home" TMPDIR="$scratch/tmp" CFFIXED_USER_HOME="$scratch/home"
+mkdir -p "$HOME" "$TMPDIR"
+unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+cat > "$scratch/fence" <<'FENCE'
+#!/bin/sh
+set -eu
+exec /usr/bin/sandbox-exec -D ROOT="$TMPDIR" -D HOME="$HOME" -p '(version 1)
+(allow default)
+(deny file-read* (subpath "/Users") (subpath "/Applications") (subpath "/Volumes"))
+(deny file-write* (require-not (require-any (subpath (param "ROOT")) (subpath (param "HOME")) (literal "/dev/null"))))
+(deny network*)
+(allow network-bind network-inbound (local ip "localhost:*"))
+(allow network-outbound (remote tcp "localhost:*"))
+(deny network-outbound (remote tcp "localhost:17891") (remote tcp "localhost:17890") (remote tcp "localhost:2080"))
+' "$@"
+FENCE
+chmod 700 "$scratch/fence"
+tags=with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_openvpn,with_openconnect,with_tailscale
+cases='^Test(Mac.*|PerAppScopeInBothRuntimeBuilders|StoreSaveProfileAndRuleRollbackOnWriteFailure|StoreChainRemapDoesNotMutateHeldSnapshotOrRollbackCopy|EnvelopeEncryptDecryptAndCrossPlatformMerge|WebDAVRoundTrip|LegacyNullSnapshotProjectsTargetModeList|MergeSettingsClearsExplicitEmptyPerAppListsAndProjectsMode|ImportBackupMixedPortConflictPreservesControllerSecret|LabDefaultAndImportedDeviceSettings|EffectiveSysProxyBypassIsolatesActiveProfile|SystemProxyToggleRollsBackOnDriverFailure|CombinedPerAppModeAndListUpdateSurvivesCloudSync|RefreshSkipsCoreReloadWhenEffectiveConfigUnchanged|RefreshPreservesExistingNodesWhenProxyProviderReturns503|RefreshDiscardsStaleResponseWhenGroupEditedMidFlight|PolicySelectionBackgroundRefresh|RefreshRetainsNodeTraffic|SubscriptionTrafficWaitsForCommit|InvalidOnlyRefreshRejectedAndPreservesWorkingNodes|YAMLRefreshZeroValidNodesPreservesExisting|ProviderEmptyNodesRefreshPreservesExisting|PartialProviderFailurePreservesScopedGroupAndOldNodes)$'
+(
+  cd core-daemon
+  packages=(./internal/keychain ./internal/rpc ./internal/sysproxy ./internal/model ./internal/config ./internal/appbundle ./internal/engine ./internal/elevate ./internal/store ./internal/cloudsync ./cmd/hacbox-core)
+  echo "=== minimal helper ==="
+  go test -mod=readonly -trimpath -timeout=60s -exec "$scratch/fence" -count=3 -shuffle=on -v \
+    -tags mac_release,mac_network_helper ./cmd/boreal-network
+  go vet -mod=readonly -tags mac_release,mac_network_helper ./cmd/boreal-network
+  for edition in release lab; do
+    echo "=== $edition ==="
+    tests=("${packages[@]}")
+    flags="$tags"
+    if [[ "$edition" == release ]]; then flags="$tags,mac_release"; tests+=(./internal/macnet ./internal/mactun ./cmd/boreal-network ./cmd/boreal-network-setup); fi
+    go test -mod=readonly -trimpath -timeout=120s -exec "$scratch/fence" -count=3 -shuffle=on -tags "$flags" -v \
+      -skip 'MacOffline|MacReleasePrivateGeneration' -run "$cases" "${tests[@]}"
+    go vet -mod=readonly -tags "$flags" "${tests[@]}"
+    echo "=== $edition vet passed ==="
+  done
+)
+(
+  cd desktop
+  for run in 1 2 3; do
+    echo "=== desktop $run ==="
+    npm --offline run typecheck
+    node --test --test-reporter=tap scripts/test-{barium-update,mac-disclaimer,mac-window-security,core-client,lightweight,lightweight-main,mac-lab,mac-backup,mac-local-port,mac-helper-ui,mac-sidebar,mac-per-app,mac-guide,mac-locales,mac-visibility,sysproxy,updater,local-tools}.cjs ../scripts/test_update_feed.mjs
+  done
+)

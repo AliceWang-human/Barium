@@ -1,0 +1,259 @@
+import { desktopNetwork, type AppSettings, type CoreStatus, type PrivilegeStatus } from '@shared/types'
+import { isMacDesktop, macEdition } from '@/utils/identity'
+
+export function macText(language = 'ZH_CN') {
+  const locale = language === 'SYSTEM' && typeof navigator !== 'undefined' ? navigator.language : language
+  const traditional = /^zh[-_](tw|hk|hant|mo)/i.test(locale)
+  return (cn: string, tw: string, en: string) => !/^zh/i.test(locale) ? en : traditional ? tw : cn
+}
+
+// During a cold start the language preference is still encrypted. Match only
+// fixed codes, including Electron's invoke prefix, and never echo the input.
+export function macStateError(message: string | undefined, language = 'SYSTEM'): string | null {
+  if (!isMacDesktop || typeof message !== 'string') return null
+  const t = macText(language)
+  // Runtime write errors may have an additional ": original file preserved".
+  const code = message.match(/(?:^|:\s*)(mac_(?:keychain|state)_\w+)(?=:|$)/)?.[1]
+  switch (code) {
+    case 'mac_keychain_unavailable': return t(
+      '迁移旧版加密数据需要读取原登录钥匙串。请解锁后重试。原数据已保留，迁移成功后无需再访问钥匙串。',
+      '移轉舊版加密資料需要讀取原登入鑰匙圈。請解鎖後再試。原始資料已保留，移轉成功後無須再存取鑰匙圈。',
+      'Migration requires the original login keychain. Unlock it and retry. Your old data is intact. After migration, the app no longer needs the keychain for local data.'
+    )
+    case 'mac_keychain_missing': return t(
+      '迁移旧版数据所需的密钥不在登录钥匙串中。请保留原数据，确认使用原来的 macOS 账户和应用版本。',
+      '移轉舊版資料所需的金鑰不在登入鑰匙圈中。請保留原始資料，確認使用原來的 macOS 帳號和應用程式版本。',
+      'The key for migrating your old data is missing from the login keychain. Keep the original files and verify your Mac account and app edition.'
+    )
+    case 'mac_state_invalid': return t(
+      '无法验证本机数据。数据文件可能已损坏，或本地密钥缺失、不匹配。请保留原文件和密钥，检查是否有可用备份。',
+      '無法驗證本機資料。資料檔案可能已損毀，或本機金鑰遺失、不符。請保留原始檔案和金鑰，檢查是否有可用備份。',
+      'The data may be damaged or the local key may be missing or incorrect. Keep the original files and key and check for backups.'
+    )
+    case 'mac_state_busy': return t(
+      '本机数据正在使用中。请等待其他实例退出后重试。', '本機資料正在使用中。請等待其他執行個體結束後再試。',
+      'Local data is in use. Wait for the other instance to exit, then retry.'
+    )
+    case 'mac_state_write_failed': return t(
+      '无法保存加密数据。请检查磁盘空间和文件写入权限后重试。', '無法儲存加密資料。請檢查磁碟空間和檔案寫入權限後再試。',
+      'Could not save encrypted data. Check disk space and file permissions, then retry.'
+    )
+    default: return null
+  }
+}
+
+// Never echo installer output, which can include system paths and diagnostics.
+export function macInstallError(message: string, language?: string): string {
+  const t = macText(language)
+  if (message.includes('mac_network_recovery_pending')) return macNetworkError('mac_network_recovery_pending', language)
+  if (message.includes('mac_network_install_location')) return t(
+    '请将正式版 Barium 移到 /Applications/Barium.app，从该位置打开后再安装系统权限服务。',
+    '請將正式版 Barium 移到 /Applications/Barium.app，從該位置開啟後再安裝系統權限服務。',
+    'Move the release version to /Applications/Barium.app and open it there to install the system permission service.'
+  )
+  if (message.includes('mac_network_busy')) return t(
+    '系统权限服务正在使用中，无法替换。请保持当前网络，等 Barium 安全退出后再更新。',
+    '系統權限服務正在使用中，無法替換。請保留目前的連線，等 Barium 安全結束後再更新。',
+    'The system permission service is in use and cannot be replaced. Keep your current connection and retry after Barium has stopped safely.'
+  )
+  return t(
+    '未完成系统权限服务安装。请重新检查服务状态，或再次安装并在 macOS 提示时授权。',
+    '未完成系統權限服務安裝。請重新檢查服務狀態，或再次安裝並在 macOS 提示時授權。',
+    'Installation did not finish. Check the service status or retry and authorize installation when macOS asks.'
+  )
+}
+
+export function macNetworkError(message: string, language?: string): string {
+  const t = macText(language)
+  if (isMacDesktop && message.includes('mac_start_cancelled')) return t(
+    '已取消本次连接。', '已取消本次連線。', 'Connection attempt cancelled.'
+  )
+  if (macEdition !== 'release') return message
+  if (message.includes('mac_per_app_invalid_match')) return t(
+    '分应用规则无效。请检查应用包路径、进程名或正则表达式。',
+    '分應用規則無效。請檢查應用程式套件路徑、程序名稱或正規表示式。',
+    'Invalid per-app rule. Check the app path, process name or regular expression.'
+  )
+  if (message.includes('mac_proxy_restore_failed')) return t(
+    '系统代理尚未恢复。请检查 macOS 网络代理设置后重试。',
+    '系統代理尚未復原。請檢查 macOS 網路代理設定後再試。',
+    'System proxy settings have not been restored. Check macOS proxy settings and retry.'
+  )
+  if (message.includes('mac_proxy_conflict')) return t(
+    '其他程序已启用系统代理。要保留现有连接，请关闭 Barium 的系统代理和 TUN 开关，仅使用本地端口。',
+    '其他程式已啟用系統代理。若要保留現有連線，請關閉 Barium 的系統代理和 TUN 開關，僅使用本機連接埠。',
+    'Another app has enabled a system proxy. Keep your current connection by turning off System Proxy and TUN in Barium and using the local port.'
+  )
+  if (message.includes('mac_network_install_') || message.includes('mac_network_busy')) return macInstallError(message, language)
+  if (message.includes('mac_tun_authorization_required') || message.includes('mac_network_service_required')) return t(
+    '系统权限服务尚未就绪。请在设置中安装或重新检查系统权限服务。仍可使用本地端口。',
+    '系統權限服務尚未就緒。請在設定中安裝或重新檢查系統權限服務。仍可使用本機連接埠。',
+    'The system permission service is unavailable. Install or check it in Settings. You can still use the local port.'
+  )
+  if (message.includes('mac_tun_start_failed')) return t(
+    '无法启动 TUN。请检查系统权限服务状态以及网卡、路由和 DNS 设置。',
+    '無法啟動 TUN。請檢查系統權限服務狀態以及網路介面、路由和 DNS 設定。',
+    'Could not start TUN. Check the system permission service, interface, routes and DNS settings.'
+  )
+  if (message.includes('mac_network_disconnected')) return t(
+    '已与系统权限服务断开连接。请在设置中重新检查服务状态。',
+    '已與系統權限服務中斷連線。請在設定中重新檢查服務狀態。',
+    'Lost contact with the system permission service. Check its status in Settings.'
+  )
+  if (message.includes('mac_network_recovery_pending')) return t(
+    '网络设置尚未恢复。请检查 macOS 网络设置后重试。',
+    '網路設定尚未復原。請檢查 macOS 網路設定後再試。',
+    'Network recovery is incomplete. Check macOS network settings before retrying.'
+  )
+  if (message.includes('mac_network_mode_conflict')) return t(
+    '系统代理和 TUN 只能启用一种。', '系統代理和 TUN 只能啟用一種。',
+    'Choose either System Proxy or TUN mode.'
+  )
+  if (message.includes('mac_proxy_recovery_pending')) return t(
+    '系统代理恢复尚未完成，已保留恢复记录。请检查 macOS 网络代理设置后重试。',
+    '系統代理復原尚未完成，已保留復原記錄。請檢查 macOS 網路代理設定後重試。',
+    'Proxy recovery is incomplete. The recovery record was kept. Check macOS network proxy settings before retrying.'
+  )
+  if (message.includes('mac_proxy_listener_required')) return t(
+    '系统代理需要可用的本地 HTTP 和 SOCKS5 端口。请检查当前配置。',
+    '系統代理需要可用的本機 HTTP 和 SOCKS5 連接埠。請檢查目前設定。',
+    'System Proxy needs a local HTTP and SOCKS5 listener. Check the active configuration.'
+  )
+  if (message.includes('mac_proxy_apply_failed')) return t(
+    '未能确认系统代理生效。请检查其他代理客户端或 macOS 网络设置，避免同时接管。',
+    '無法確認系統代理生效。請檢查其他代理用戶端或 macOS 網路設定，避免同時接管。',
+    'Could not confirm that System Proxy took effect. Check for another proxy client and review macOS proxy settings.'
+  )
+  if (message.includes('existing proxy, automatic configuration or authentication')) return t(
+    'macOS 已有代理、自动配置或认证设置。请核对网络设置，避免覆盖其他应用的代理。',
+    'macOS 已有代理、自動設定或認證設定。請核對網路設定，避免覆蓋其他應用程式的代理。',
+    'macOS already has a proxy, automatic configuration or authentication settings. Check the existing network settings.'
+  )
+  if (message.includes('cannot lock macOS network preferences') || message.includes('authorize macOS proxy settings')) return t(
+    '无法更改 macOS 代理设置。请检查授权，或在网络设置空闲时重试。',
+    '無法變更 macOS 代理設定。請檢查授權，或在網路設定閒置時重試。',
+    'Could not change macOS proxies. Check permission or retry when network settings are available.'
+  )
+  if (message.includes('mac_tun_disabled')) return t(
+    '当前配置包含 TUN 入站。请检查 TUN 开关和配置。', '目前設定包含 TUN 入站。請檢查 TUN 開關及設定。',
+    'The profile contains a TUN inbound. Review the TUN switch and the profile.'
+  )
+  if (message.includes('mac_tun_config')) return t(
+    '当前配置与 macOS TUN 不兼容，请检查网卡、路由和 DNS。', '目前設定與 macOS TUN 不相容，請檢查網卡、路由和 DNS。',
+    'This profile is incompatible with macOS TUN. Check the interface, routes and DNS.'
+  )
+  return message
+}
+
+export type MacMode = 'systemProxy' | 'tun'
+export type MacNetworkAction = 'start' | 'stop' | 'mode' | null
+
+// A pending Start may still have a STOPPED snapshot. Its button must issue
+// Stop, never a second Start. A live mode change is also interruptible.
+export function macPowerState(status: CoreStatus | null, action: MacNetworkAction) {
+  const stopping = action === 'stop' || status?.state === 'STOPPING'
+  const cancel = isMacDesktop && !stopping && (action === 'start' || status?.state === 'STARTING')
+  const disabled = !cancel && (stopping || status?.state === 'STARTING' ||
+    (action === 'mode' && status?.state !== 'RUNNING'))
+  return { cancel, disabled }
+}
+
+// RUNNING describes the local core. A retained listener does not prove
+// that macOS is routing requests through it.
+export function macProxyWarning(status: CoreStatus | null, settings: AppSettings | null) {
+  if (macEdition !== 'release' || !status || status.macNetwork?.edition !== 'release') return null
+  const recovery = Boolean(status.proxyRecoveryPending)
+  const running = status.state === 'RUNNING'
+  // A failed live enable rolls back the saved preference.
+  const failed = status.lastError?.includes('mac_proxy_conflict') || status.lastError?.includes('mac_proxy_apply_failed')
+  const unconfirmed = running && status.macNetwork.systemProxy && (settings?.systemProxyEnabled || failed) &&
+    (!status.systemProxyActive || status.systemProxyWaiting)
+  if (!recovery && !unconfirmed) return null
+  const t = macText(settings?.language)
+  const port = status.mixedPort
+  const endpoint = running && Number.isInteger(port) && port >= 1024 && port <= 65535 ? `127.0.0.1:${port}` : ''
+  return {
+    recovery,
+    label: recovery ? t('系统代理待恢复', '系統代理待復原', 'Proxy recovery pending')
+      : t('系统代理未确认', '系統代理未確認', 'System proxy unconfirmed'),
+    local: running ? t('本地核心仍在运行', '本機核心仍在執行', 'Local core still running') + (endpoint ? ` · ${endpoint}` : '')
+      : status.state === 'STOPPED' ? t('本地核心已停止', '本機核心已停止', 'Local core stopped') : '',
+    retry: recovery
+      ? running ? t('重试停止', '重試停止', 'Retry stop') : t('重试恢复', '重試復原', 'Retry restore')
+      : undefined
+  }
+}
+
+export function macServiceRecovering(privilege: PrivilegeStatus | null) {
+  return privilege?.message === 'mac_network_recovery_pending'
+}
+
+export function canRevokeMacService(status: CoreStatus | null, privilege: PrivilegeStatus | null, action: MacNetworkAction) {
+  return macEdition === 'release' && status?.macNetwork?.edition === 'release' &&
+    status.state === 'STOPPED' && !status.proxyRecoveryPending && !status.systemProxyActive &&
+    !status.systemProxyWaiting && !status.tunActive && !action && macModeReady(privilege, 'tun')
+}
+
+export function macRevokeError(message: string, language?: string) {
+  const t = macText(language)
+  if (message.includes('mac_network_busy')) return t(
+    '系统权限服务正在使用中。请先断开 Barium，再撤销权限。',
+    '系統權限服務正在使用中。請先中斷 Barium，再撤銷權限。',
+    'The service is in use. Disconnect Barium before revoking access.')
+  if (message.includes('mac_network_revoked_preferences_failed')) return t(
+    '权限已撤销，但未能保存模式。请手动关闭 Barium 的系统代理和 TUN 开关。',
+    '權限已撤銷，但無法儲存模式。請手動關閉 Barium 的系統代理和 TUN 開關。',
+    'Access was revoked, but the mode could not be saved. Turn off System Proxy and TUN in Barium.')
+  if (/mac_(?:network|proxy)_recovery_pending|mac_network_install_location/.test(message)) return macNetworkError(message, language)
+  return t('未能确认权限已撤销。请检查服务状态后重试。', '無法確認權限已撤銷。請檢查服務狀態後重試。',
+    'Could not verify that access was revoked. Check the service status and retry.')
+}
+
+export function canInstallMacService(privilege: PrivilegeStatus | null) {
+  return privilege?.platform === 'darwin' && !privilege.serviceRunning && !macServiceRecovering(privilege)
+}
+
+export function macModeReady(privilege: PrivilegeStatus | null, mode: MacMode) {
+  return privilege?.platform === 'darwin' && privilege.serviceInstalled === true &&
+    privilege.serviceRunning === true && !macServiceRecovering(privilege) && (mode !== 'tun' || privilege.tunReady === true)
+}
+
+interface AccessState {
+  macCommandId?: number
+  settings: AppSettings | null
+  status: CoreStatus | null
+  privilege: PrivilegeStatus | null
+  coreDisconnected: boolean
+  connectionEpoch: number
+}
+
+// Bind each switch to the connection and mode it was rendered for.
+export function modeRequest(state: AccessState, mode: MacMode) {
+  const { settings, status, privilege, coreDisconnected, connectionEpoch } = state
+  if (macEdition !== 'release' || !settings || !status || coreDisconnected ||
+    (status.state !== 'STOPPED' && status.state !== 'RUNNING') ||
+    !desktopNetwork(macEdition, status.macNetwork)[mode]) return null
+  return {
+    mode,
+    macCommandId: state.macCommandId,
+    ready: macModeReady(privilege, mode),
+    recovery: Boolean(status.proxyRecoveryPending),
+    running: status.state === 'RUNNING',
+    port: settings.mixedPort,
+    profile: settings.selectedProfileId,
+    stack: settings.tunStack,
+    mtu: settings.tunMtu,
+    session: status.connectedSinceMs,
+    instance: status.serverInstanceId,
+    connectionEpoch,
+    proxy: settings.systemProxyEnabled,
+    tun: settings.tunEnabled
+  }
+}
+
+export type ModeRequest = NonNullable<ReturnType<typeof modeRequest>>
+
+export function isCurrentRequest(request: ModeRequest, state: AccessState) {
+  const next = modeRequest(state, request.mode)
+  return next !== null && (Object.keys(request) as (keyof ModeRequest)[]).every(key => next[key] === request[key])
+}

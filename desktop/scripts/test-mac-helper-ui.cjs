@@ -1,0 +1,258 @@
+// Run with node --test scripts/test-mac-helper-ui.cjs. The real store only
+// sees a fake preload, an in-memory snapshot and controlled RPC responses.
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const path = require('node:path')
+const { test } = require('node:test')
+const vm = require('node:vm')
+const ts = require('typescript')
+
+const compiled = new Map()
+function load(file, mocks = {}, globals = {}) {
+  if (!compiled.has(file)) {
+    const source = fs.readFileSync(path.join(__dirname, '../src', file), 'utf8')
+    const code = ts.transpile(source, {
+      module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true
+    }, file)
+    compiled.set(file, new vm.Script(code, { filename: file }))
+  }
+  const exports = {}
+  compiled.get(file).runInNewContext({
+    exports, ...globals, require(id) { assert.ok(id in mocks, id); return mocks[id] }
+  })
+  return exports
+}
+
+const missing = { platform: 'darwin', serviceInstalled: false, serviceRunning: false, tunReady: false }
+const ready = { platform: 'darwin', serviceInstalled: true, serviceRunning: true, tunReady: true }
+
+async function fixture(edition = 'release', network = { edition: 'release', systemProxy: true, tun: true }) {
+  const calls = []
+  const snapshot = {
+    settings: { language: 'EN', mixedPort: 17891, tunEnabled: false, systemProxyEnabled: false },
+    status: { state: 'RUNNING', serverInstanceId: 'A', connectedSinceMs: 101, macNetwork: network },
+    privilege: missing, snapshotRevision: 1
+  }
+  const api = {
+    onCoreEvent(fn) { api.event = fn }, onUpdateStateChange() {},
+    getMeta: async () => ({}), updateGetState: async () => null,
+    reconnectCore() { assert.fail('Mac helper installation must not reconnect the core') },
+    reply: () => snapshot,
+    async rpc(method, params) { calls.push(method); assert.equal(params, undefined); return api.reply(method) }
+  }
+  const mocks = {
+    '@/utils/identity': { isMacDesktop: true, macEdition: edition },
+    '@shared/types': load('shared/types.ts'), zustand: require('zustand'), '@/i18n/strings': {}
+  }
+  mocks['@/utils/macAccess'] = load('renderer/src/utils/macAccess.ts', mocks)
+  const { useAppStore: store } = load('renderer/src/store/useAppStore.ts', mocks, {
+    setTimeout: () => 0, window: { hacbox: api }
+  })
+  const get = store.getState
+  store.setState({ inspectEgressIp: async () => {} })
+  await get().bootstrap()
+  assert.deepEqual(calls.splice(0), ['state/get'])
+  return { calls, api, get, snapshot, store }
+}
+
+test('only explicit installation requests approval, refreshes status once and preserves a running connection', async () => {
+  for (const mode of ['systemProxy', 'tun']) {
+    const { get, calls, api } = await fixture('release', { edition: 'release', [mode]: true })
+    const { settings, status, manageMacService } = get()
+    get().openTunPrompt(mode)
+    assert.equal(get().tunPromptTarget, mode)
+    assert.deepEqual(calls, [])
+    let complete
+    api.reply = method => method === 'privilege/install' ? new Promise(resolve => { complete = resolve }) : ready
+    const pending = manageMacService('install')
+    await manageMacService('install')
+    await manageMacService('check')
+    assert.equal(get().macServiceAction, 'install')
+    assert.deepEqual(calls, ['privilege/install'])
+    complete(missing)
+    await pending
+    assert.deepEqual(calls, ['privilege/install', 'privilege/status'])
+    assert.equal(get().privilege, ready)
+    assert.equal(get().macServiceAction, null)
+    assert.equal(get().macServiceIssue, null)
+    assert.equal(get().tunPromptOpen, false)
+    assert.equal(get().status, status)
+    assert.equal(get().settings, settings)
+    assert.equal(get().toasts.at(-1).tone, 'success')
+    await manageMacService('install')
+    assert.equal(calls.length, 2)
+  }
+})
+
+test('local connections and already authorized connections start and stop without any installation prompt', async () => {
+  for (const mode of [null, 'systemProxy', 'tun']) {
+    const { api, get, calls, store, snapshot } = await fixture()
+    const settings = { ...snapshot.settings, systemProxyEnabled: mode === 'systemProxy', tunEnabled: mode === 'tun' }
+    const privilege = mode ? ready : missing
+    const status = { ...snapshot.status, state: 'STOPPED' }
+    store.setState({ settings, status, privilege })
+    api.reply = method => ({
+      settings, privilege, snapshotRevision: calls.length + 1,
+      status: { ...status, state: method === 'core/start' ? 'RUNNING' : 'STOPPED' }
+    })
+    await get().toggleCore()
+    await get().toggleCore()
+    assert.deepEqual(calls, ['core/start', 'core/stop'])
+    assert.equal(get().tunPromptOpen, false)
+    assert.equal(get().status.state, 'STOPPED')
+  }
+})
+
+test('a saved mode with missing service offers installation before start, but never blocks stop', async () => {
+  for (const mode of ['systemProxy', 'tun']) {
+    const { get, calls, store, snapshot } = await fixture()
+    store.setState({
+      settings: { ...get().settings, [mode + 'Enabled']: true },
+      status: { ...snapshot.status, state: 'STOPPED' }
+    })
+    await get().toggleCore()
+    assert.deepEqual(calls, [])
+    assert.equal(get().tunPromptTarget, mode)
+    get().closeTunPrompt()
+    store.setState({ status: snapshot.status })
+    await get().toggleCore()
+    assert.deepEqual(calls, ['core/stop'])
+    assert.equal(get().tunPromptOpen, false)
+  }
+})
+
+test('Lab, incompatible and disconnected cores cannot install or check the service', async () => {
+  for (const [edition, core, offline] of [
+    ['lab', 'release', false], ['release', 'lab', false], ['unavailable', 'release', false], ['release', 'release', true]
+  ]) {
+    const { api, get, calls } = await fixture(edition, { edition: core, systemProxy: true, tun: true })
+    if (offline) api.event({ method: 'event/coreDisconnected' })
+    for (const target of ['tun', 'systemProxy', 'winbridge']) get().openTunPrompt(target)
+    await get().manageMacService('install')
+    await get().manageMacService('check')
+    assert.deepEqual(calls, [])
+    assert.equal(get().tunPromptOpen, false)
+  }
+})
+
+test('cancellation and installer failures remain retryable without echoing raw diagnostics', async () => {
+  for (const [code, label] of [
+    ['mac_network_install_location', /\/Applications\/Barium\.app/], ['mac_network_busy', /in use/],
+    ['mac_network_install_failed', /did not finish/], ['cancelled', /did not finish/]
+  ]) {
+    const { api, get, calls } = await fixture()
+    get().openTunPrompt('tun')
+    api.reply = () => { throw new Error(code + ': private diagnostic') }
+    await get().manageMacService('install')
+    assert.match(get().macServiceIssue, label)
+    assert.doesNotMatch(get().macServiceIssue, /private|mac_network_/)
+    assert.equal(get().tunPromptOpen, true)
+    assert.equal(get().macServiceAction, null)
+    assert.equal(get().privilege, missing)
+    api.reply = () => ready
+    await get().manageMacService('check')
+    assert.equal(get().macServiceIssue, null)
+    assert.deepEqual(calls, ['privilege/install', 'privilege/status'])
+  }
+})
+
+test('a successful install RPC alone cannot mark a service ready', async () => {
+  for (const stale of [missing, { ...ready, serviceRunning: false }, { ...ready, tunReady: false }, { ...ready, platform: 'win32' }]) {
+    const { get, api, calls } = await fixture()
+    api.reply = method => method === 'privilege/install' ? ready : stale
+    get().openTunPrompt('tun')
+    await get().manageMacService('install')
+    assert.deepEqual(calls, ['privilege/install', 'privilege/status'])
+    assert.ok(get().macServiceIssue)
+    assert.equal(get().tunPromptOpen, true)
+    assert.equal(get().toasts.length, 0)
+    assert.equal(get().privilege, stale.platform === 'darwin' ? stale : missing)
+  }
+})
+
+test('recovery in progress blocks both mode starts and reinstallation', async () => {
+  for (const mode of ['systemProxy', 'tun']) {
+    const { get, calls, store, snapshot } = await fixture()
+    store.setState({
+      settings: { ...get().settings, [mode + 'Enabled']: true },
+      privilege: { ...ready, tunReady: false, message: 'mac_network_recovery_pending' },
+      status: { ...snapshot.status, state: 'STOPPED' }
+    })
+    await get().toggleCore()
+    await get().manageMacService('install')
+    assert.deepEqual(calls, [])
+    assert.equal(get().tunPromptTarget, mode)
+  }
+})
+
+test('late replies cannot authorize a disconnected core or replace a newer snapshot', async () => {
+  for (const kind of ['disconnect', 'newer', 'restart']) {
+    const { get, api, snapshot, calls } = await fixture()
+    let release
+    api.reply = () => new Promise(resolve => { release = resolve })
+    get().openTunPrompt('tun')
+    const operation = get().manageMacService(kind === 'newer' ? 'check' : 'install')
+    if (kind === 'disconnect') api.event({ method: 'event/coreDisconnected' })
+    else get().applySnapshot({
+      ...snapshot, snapshotRevision: 2, privilege: { ...missing },
+      status: { ...snapshot.status, serverInstanceId: kind === 'restart' ? 'B' : 'A' }
+    })
+    release(ready)
+    await operation
+    assert.equal(get().macServiceAction, null)
+    assert.equal(get().privilege.serviceInstalled, false)
+    assert.equal(calls.length, 1)
+    assert.equal(get().toasts.some(t => t.tone === 'success'), false)
+  }
+})
+
+test('revocation checks the stopped state, ignores double-clicks and refreshes the saved switches', async () => {
+  const { api, get, store, calls, snapshot } = await fixture()
+  const status = { ...snapshot.status, state: 'STOPPED' }
+  for (const unsafe of [
+    { state: 'RUNNING' }, { state: 'STARTING' }, { state: 'STOPPING' },
+    { proxyRecoveryPending: true }, { systemProxyActive: true }, { tunActive: true }
+  ]) {
+    store.setState({ status: { ...status, ...unsafe }, privilege: ready })
+    await get().manageMacService('revoke')
+  }
+  store.setState({ status, privilege: ready, macNetworkAction: 'start' })
+  await get().manageMacService('revoke')
+  assert.deepEqual(calls, [])
+  store.setState({ macNetworkAction: null, settings: { ...snapshot.settings, tunEnabled: true } })
+  let resolve
+  api.reply = method => method === 'privilege/uninstall' ? new Promise(done => { resolve = done })
+    : { ...snapshot, privilege: missing, status, snapshotRevision: 2 }
+  const pending = get().manageMacService('revoke')
+  await get().manageMacService('revoke')
+  await get().toggleCore()
+  assert.deepEqual(calls, ['privilege/uninstall'])
+  resolve(missing)
+  await pending
+  assert.deepEqual(calls, ['privilege/uninstall', 'state/get'])
+  assert.equal(get().settings.tunEnabled, false)
+  assert.equal(get().privilege.serviceInstalled, false)
+  assert.equal(get().macServiceAction, null)
+  assert.equal(get().macServiceIssue, null)
+  assert.equal(get().toasts.at(-1).tone, 'success')
+})
+
+test('revocation denies Lab and never claims success on a stale service or a cancelled prompt', async () => {
+  for (const failure of ['mac_network_revoke_failed', 'mac_network_busy', 'mac_network_recovery_pending', null, 'lab']) {
+    const { api, get, store, calls, snapshot } = await fixture(failure === 'lab' ? 'lab' : 'release')
+    const status = { ...snapshot.status, state: 'STOPPED' }
+    store.setState({ status, privilege: ready })
+    api.reply = method => {
+      if (method === 'privilege/uninstall' && failure) throw Error(failure + ': private')
+      return { ...snapshot, privilege: ready, status, snapshotRevision: 2 }
+    }
+    await get().manageMacService('revoke')
+    assert.deepEqual(calls, failure === 'lab' ? [] : ['privilege/uninstall', 'state/get'])
+    if (failure !== 'lab') {
+      assert.ok(get().macServiceIssue)
+      assert.doesNotMatch(get().macServiceIssue, /private|mac_network/)
+    }
+    assert.equal(get().privilege.serviceRunning, true)
+    assert.equal(get().macServiceAction, null)
+  }
+})
