@@ -1,7 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { EventEmitter, once } from 'node:events'
-import { createReadStream, existsSync, readFileSync, statSync, unlinkSync } from 'node:fs'
+import { closeSync, constants, createReadStream, existsSync, fstatSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import net from 'node:net'
 import { basename, join, resolve } from 'node:path'
 import readline from 'node:readline'
@@ -17,6 +17,7 @@ const patchHelperHash = isMacOS && lab.edition === 'release' && typeof __BOREAL_
 const installedTool = '/Library/PrivilegedHelperTools/io.github.beargrandfather.boreal.network'
 const MAC_RETRY_MS = [1000, 2000, 4000, 8000, 16000]
 const MAC_STABLE_MS = 30_000
+const MAC_EXIT_DRAIN_MS = 150
 // The helper exchange has a 15 s read deadline. Allow time for the reply,
 // then check the same transport once instead of leaving the UI waiting.
 const MAC_STOP_MS = 19_000
@@ -25,6 +26,58 @@ const MAC_STATE_FAILURES = new Set([
 ])
 const MAX_STDERR_LOGS = 200
 const MAX_RECENT_LOGS = 1000
+
+// Only fixed categories and the OS exit status may survive an app restart.
+// Panic text and stacks can contain URLs, node credentials and local paths.
+const macExitReasons = {
+  dns: 'DNS rule set validation (ValidateRuleSetMetadataUpdate)',
+  conversion: 'interface conversion',
+  panic: 'Go panic',
+  fatal: 'fatal runtime error',
+  unknown: 'unexpected termination'
+}
+type MacExitReason = keyof typeof macExitReasons
+type MacExit = { timestampMs: number; reason: MacExitReason; status: string }
+
+function macFatalReason(text: string): MacExitReason | undefined {
+  if (text.startsWith('fatal error:')) return 'fatal'
+  if (!text.startsWith('panic:')) return
+  if (text.includes('ValidateRuleSetMetadataUpdate')) return 'dns'
+  return text.startsWith('panic: interface conversion:') ? 'conversion' : 'panic'
+}
+
+function macExitMessage(exit: MacExit): string {
+  return `[core] ${macExitReasons[exit.reason]} (${exit.status})`
+}
+
+function readMacExit(file: string): MacExit | undefined {
+  try {
+    const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    try {
+      const info = fstatSync(fd)
+      if (!info.isFile() || info.size > 256) return
+      const entry = JSON.parse(readFileSync(fd, 'utf8')) as MacExit
+      if (Number.isSafeInteger(entry.timestampMs) && entry.timestampMs > 0 && entry.timestampMs <= Date.now() &&
+          typeof entry.reason === 'string' && Object.hasOwn(macExitReasons, entry.reason) &&
+          typeof entry.status === 'string' && /^(?:code \d{1,3}|SIG[A-Z0-9]{1,12}|EOF)$/.test(entry.status)) return entry
+    } finally {
+      closeSync(fd)
+    }
+  } catch { /* No valid previous diagnostic. */ }
+}
+
+function saveMacExit(file: string, entry: MacExit): void {
+  // One private record per edition. Do not follow a pre-existing symlink.
+  try {
+    const temp = file + '.' + randomUUID()
+    writeFileSync(temp, JSON.stringify(entry), { mode: 0o600, flag: 'wx' })
+    try {
+      renameSync(temp, file)
+    } catch {
+      unlinkSync(temp)
+    }
+  } catch { /* A read-only profile must not block recovery. */ }
+}
 
 // Apply the same boundary to replies, nested sync results and state events
 // before they reach either the tray or Electron IPC, even from an older core.
@@ -139,12 +192,18 @@ export class CoreClient extends EventEmitter {
   private binaryHashCache: { path: string; size: number; mtimeMs: number; sha256: string } | null = null
 
   public readonly dataDir: string
+  private readonly exitFile: string
   public readonly rulesetDir: string
   public readonly coreBinaryPath: string
 
   constructor() {
     super()
     this.dataDir = join(app.getPath('appData'), isMacOS ? lab.dataName : 'HacBox')
+    this.exitFile = join(this.dataDir, 'last-core-exit.json')
+    if (isMacOS) {
+      const last = readMacExit(this.exitFile)
+      if (last) this.recordStderrLog(macExitMessage(last), 2, last.timestampMs)
+    }
     this.coreBinaryPath = this.resolveCoreBinary()
     this.rulesetDir = this.resolveRulesetDir()
   }
@@ -527,6 +586,9 @@ export class CoreClient extends EventEmitter {
     let stateExit = false
     let stderrClosed = false
     let deferredClose: Error | undefined
+    let exitStatus: string | undefined
+    let reason: MacExitReason | undefined
+    let drainTimer: NodeJS.Timeout | undefined
     const stateFailure = (code: string) => {
       if (this.child !== child) return
       this.macStateFailure = code
@@ -537,7 +599,7 @@ export class CoreClient extends EventEmitter {
 
     // A failed write can reach both the RPC callback and the stream. Only
     // the current child owns the transport, including during a handoff.
-    const disconnected = (err: Error) => {
+    const disconnected = (err: Error, expired = false) => {
       if (this.child !== child) return
       if (isMacOS && starting && !this.shuttingDown) {
         // Node can deliver exit or stdout EOF before the last stderr line.
@@ -547,7 +609,22 @@ export class CoreClient extends EventEmitter {
         }
         if (stateExit || unlocking) return stateFailure('mac_keychain_unavailable')
       }
-      this.disconnectTransport(false, err, !unlocking)
+      if (isMacOS && !starting && !this.shuttingDown &&
+          (exitStatus || err.message === 'Core output closed' || (err as NodeJS.ErrnoException).code === 'EPIPE')) {
+        // The child's stdout, exit status and final stderr line can arrive in
+        // any order. Only wait for this specific child and never indefinitely.
+        if (!expired && (!exitStatus || !stderrClosed)) {
+          drainTimer ??= setTimeout(() => disconnected(err, true), MAC_EXIT_DRAIN_MS)
+          return
+        }
+        const exit = { timestampMs: Date.now(), status: exitStatus ?? 'EOF', reason: reason ?? 'unknown' } satisfies MacExit
+        const entry = this.recordStderrLog(macExitMessage(exit), 2, exit.timestampMs)
+        saveMacExit(this.exitFile, exit)
+        if (this.desiredLogStream) this.emit('event', { method: 'event/log', params: entry })
+        err = new Error(`mac_core_exit (${exit.status})`)
+      }
+      if (drainTimer) clearTimeout(drainTimer)
+      this.disconnectTransport(false, err, !unlocking && !exitStatus)
       if (!this.shuttingDown && child.pid) {
         if (isMacOS) return this.scheduleMacRetry()
         setTimeout(() => {
@@ -565,6 +642,7 @@ export class CoreClient extends EventEmitter {
     }
     child.on('exit', (code, signal) => {
       stateExit = code === 78
+      if (isMacOS) exitStatus = signal || `code ${code}`
       disconnected(new Error(`hacbox-core exited (${signal || `code ${code}`})`))
     })
 
@@ -583,11 +661,14 @@ export class CoreClient extends EventEmitter {
       stderr.on('close', () => {
         stderrClosed = true
         if (deferredClose) disconnected(deferredClose)
+        else if (!starting && exitStatus) disconnected(new Error('Core output closed'))
       })
       stderr.on('line', line => {
         if (this.child !== child) return
         const text = line.trim()
         if (!starting) {
+          reason ??= macFatalReason(text)
+          if (reason) return
           if (text !== 'mac_state_unlocked' && text !== 'mac_state_unlocking') logStderr(text)
           return
         }
@@ -815,6 +896,11 @@ export class CoreClient extends EventEmitter {
     // power delivery and user start/stop requests remain available.
     const backingOff = isMacOS && !this.startPromise && !this.socket && !this.child &&
       (this.macRetryTimer !== null || this.macRetryCount >= MAC_RETRY_MS.length)
+    if (backingOff && method === 'logs/recent') return this.snapshotStderrLogs() as T
+    if (backingOff && method === 'logs/clear') {
+      this.clearStderrLogsUpTo(this.stderrLogSeq)
+      return true as T
+    }
     if (backingOff && !['core/start', 'core/stop', 'core/powerEvent', 'logs/setStream'].includes(method)) {
       throw new Error('Core is disconnected')
     }
@@ -902,12 +988,12 @@ export class CoreClient extends EventEmitter {
     }
   }
 
-  private recordStderrLog(message: string): CoreLogEntry {
+  private recordStderrLog(message: string, level = 3, timestampMs = Date.now()): CoreLogEntry {
     // Negative monotonic IDs never collide with Go LogHub's positive IDs or same-ms stderr chunks.
     const entry: CoreLogEntry = {
       id: --this.stderrLogSeq,
-      timestampMs: Date.now(),
-      level: 3,
+      timestampMs,
+      level,
       message
     }
     if (this.stderrCount < MAX_STDERR_LOGS) {
@@ -931,6 +1017,11 @@ export class CoreClient extends EventEmitter {
   }
 
   private clearStderrLogsUpTo(watermark: number): void {
+    if (isMacOS && !this.snapshotStderrLogs().some(e => e.level === 2 && e.id < watermark)) {
+      try { unlinkSync(this.exitFile) } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('Could not clear core exit log')
+      }
+    }
     if (this.stderrCount === 0) return
     const kept: CoreLogEntry[] = []
     for (let i = 0; i < this.stderrCount; i++) {

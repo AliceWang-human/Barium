@@ -43,6 +43,7 @@ export const DashboardPage: React.FC = () => {
   const { railCollapsed } = usePrismViewport()
   const compactMac = isMacDesktop && railCollapsed
   const settings = useAppStore((s) => s.settings)
+  const offline = useAppStore((s) => isMacDesktop && s.coreDisconnected)
   const status = useAppStore((s) => isMacDesktop && s.coreDisconnected ? null : s.status)
   const proxyCheck = useAppStore((s) => s.systemProxyCheck)
   const privilege = useAppStore((s) => s.privilege)
@@ -66,6 +67,7 @@ export const DashboardPage: React.FC = () => {
   const testingIds = useAppStore((s) => s.testingProfileIds)
 
   const toggleCore = useAppStore((s) => s.toggleCore)
+  const retryCore = useAppStore((s) => s.retryCore)
   const updateSettings = useAppStore((s) => s.updateSettings)
   const inspectEgressIp = useAppStore((s) => s.inspectEgressIp)
   const setDashboardVisible = useAppStore((s) => s.setDashboardVisible)
@@ -117,14 +119,17 @@ export const DashboardPage: React.FC = () => {
   const isStopping = status?.state === 'STOPPING'
   const isTransitioning = status?.state === 'STARTING' || isStopping || Boolean(networkAction)
   const t = macText(settings?.language)
-  const egressPlaceholder = isMacDesktop && !egressError && status?.state === 'STOPPED'
+  const offlineLabel = t('内核离线', '核心離線', 'Core offline')
+  const unknownMode = t('网络状态未知', '網路狀態未知', 'Network status unknown')
+  const egressPlaceholder = offline ? t('暂无出口 IP', '暫無出口 IP', 'Exit IP unavailable')
+    : isMacDesktop && !egressError && status?.state === 'STOPPED'
     ? t('点击检测出口 IP', '按一下檢測出口 IP', 'Check exit IP') : strings.egressTapToRetry
   const refreshEgress = () => void inspectEgressIp({ force: true, manual: true })
   const warning = macProxyWarning(status, settings)
   const recovery = Boolean(warning?.recovery)
   const power = macPowerState(status, networkAction)
   const cancelLabel = power.cancel ? t('取消连接', '取消連線', 'Cancel connection') : undefined
-  const toggle = () => void toggleCore(status ? { status, connectionEpoch, macCommandId, settings } : undefined)
+  const toggle = () => offline ? void retryCore() : void toggleCore(status ? { status, connectionEpoch, macCommandId, settings } : undefined)
   const isDirectMode = settings?.outboundMode === 'DIRECT'
 
   useEffect(() => {
@@ -179,7 +184,7 @@ export const DashboardPage: React.FC = () => {
     if (!isPolicyMode || !isRunning || isDirectMode || policyModels.length === 0) return null
     return policyModels.find((m) => m.tag === egressTargetGroupTag) || policyModels[0]
   }, [isPolicyMode, isRunning, isDirectMode, policyModels, egressTargetGroupTag])
-  const dotColor = warning || isTransitioning ? 'var(--hb-amber)' : isRunning ? 'var(--hb-primary)' : 'var(--hb-text-faint)'
+  const dotColor = offline || warning || isTransitioning ? 'var(--hb-amber)' : isRunning ? 'var(--hb-primary)' : 'var(--hb-text-faint)'
 
   // The running bit and an exit IP alone cannot confirm a system-wide route.
   const releaseStatus = macEdition === 'release' && isRunning
@@ -187,7 +192,7 @@ export const DashboardPage: React.FC = () => {
       : status.systemProxyActive ? t('系统代理已启用', '系統代理已啟用', 'System Proxy active')
       : t('本地核心运行中', '本機核心執行中', 'Local core running')
     : null
-  const statusText = networkAction === 'stop' || isStopping ? strings.statusDisconnecting
+  const statusText = offline ? offlineLabel : networkAction === 'stop' || isStopping ? strings.statusDisconnecting
     : networkAction === 'mode' && isRunning ? t('正在切换', '正在切換', 'Switching')
     : networkAction === 'start' || status?.state === 'STARTING' ? strings.statusConnecting
     : warning ? warning.label
@@ -404,14 +409,14 @@ export const DashboardPage: React.FC = () => {
     strings.winBridgeShort
   ])
 
-  const localPortText = isMacDesktop && status?.state === 'RUNNING'
+  const localPortText = offline ? '--' : isMacDesktop && status?.state === 'RUNNING'
     ? Number.isInteger(status.mixedPort) && status.mixedPort >= 1024 && status.mixedPort <= 65535
       ? `:${status.mixedPort}` : '--'
     : `:${settings?.mixedPort || defaultMixedPort}`
-  const nextIntake = proxyEnabled ? strings.systemProxy : tunEnabled ? 'TUN' : t('仅本地端口', '僅本機連接埠', 'Local port only')
+  const nextIntake = offline ? unknownMode : proxyEnabled ? strings.systemProxy : tunEnabled ? 'TUN' : t('仅本地端口', '僅本機連接埠', 'Local port only')
   const preview = macEdition === 'release' && status?.state === 'STOPPED' && !warning
     ? t('下次连接 · ', '下次連線 · ', 'Next connection · ') + nextIntake : ''
-  const intakeSummary = warning ? warning.label : preview ? preview
+  const intakeSummary = offline ? unknownMode : warning ? warning.label : preview ? preview
     : (caps.systemProxy || caps.tun || caps.winBridge) && activeIntakeLabels.length > 0
       ? activeIntakeLabels.join(' + ')
       : t('仅本地', '僅本機', 'Local') + ' ' + localPortText
@@ -511,7 +516,18 @@ export const DashboardPage: React.FC = () => {
 
   const intakeItems = tiles.filter(item =>
     item.id === 'sys_proxy' ? caps.systemProxy : item.id === 'tun' ? caps.tun : caps.winBridge)
-  const localPortPanel = isMacDesktop && !caps.systemProxy && !caps.tun
+  // A missing snapshot tells us nothing about the last active network mode.
+  const localPortPanel = offline ? (
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <span role="status" className="text-[13px]">{offlineLabel}</span>
+      <div className="flex flex-wrap gap-1.5">
+        <PrismPillButton size="sm" variant="ghost" onClick={() => openSubPage('logs')}>{strings.navLogs}</PrismPillButton>
+        <PrismPillButton size="sm" variant="primary" onClick={toggle}>
+          {t('重连内核', '重新連接核心', 'Retry core')}
+        </PrismPillButton>
+      </div>
+    </div>
+  ) : isMacDesktop && !caps.systemProxy && !caps.tun
     ? <MacLocalPortPanel onEdit={openLocalProxyDialog} showLegacyNotice={macEdition === 'lab'} />
     : undefined
 

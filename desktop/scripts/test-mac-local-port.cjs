@@ -597,6 +597,35 @@ test('stopped Mac previews the selected intake independently of the outbound mod
   }
 })
 
+test('offline Mac release shows diagnostics and a safe retry instead of a local-only connection', () => {
+  const f = releaseDashboard()
+  const { state } = f
+  state.coreDisconnected = true
+  state.status.systemProxyActive = true
+  state.settings.systemProxyEnabled = true
+  const commands = []
+  state.retryCore = () => commands.push('retry')
+  state.openSubPage = page => commands.push(page)
+  f.render()
+  f.controls.find(c => c.children === 'Retry core').onClick()
+  f.controls.find(c => c.children === f.load('@/i18n/strings').resolveStrings('EN').navLogs).onClick()
+  assert.deepEqual(commands, ['retry', 'logs'])
+  assert.equal(f.writes.length, 0)
+  let style
+  const load = renderer(state, { hacbox: { macEdition: 'release', isMacLab: false },
+    innerWidth: 1120, localStorage: { getItem: () => style } })
+  const Dashboard = load('@/pages/DashboardPage').DashboardPage
+  for (style of ['CLASSIC', 'LANDMARK', 'FOCUS', 'COMPACT']) {
+    const html = renderToStaticMarkup(React.createElement(Dashboard))
+    assert.match(html, /Core offline/)
+    assert.match(html, /Retry core/)
+    assert.doesNotMatch(html, /Loopback only|Local port only|Local :|17891|System Proxy active|TUN active|Detection failed/)
+  }
+  const { macNetworkError } = load('@/utils/macAccess')
+  assert.match(macNetworkError('Core disconnected: mac_core_exit (code 2)', 'ZH_CN'), /退出码 2.*内核日志/)
+  assert.match(macNetworkError('mac_core_exit (SIGKILL)', 'EN'), /SIGKILL.*core logs/)
+})
+
 test('Mac release never infers TUN activity from the requested mode and can disable it without permission', async () => {
   const f = releaseDashboard()
   f.state.privilege = null

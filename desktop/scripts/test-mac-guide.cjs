@@ -118,7 +118,7 @@ test('Mac sidebar only reports a valid running endpoint, in expanded and folded 
   sidebar.state.coreDisconnected = true
   sidebar.state.sidebarMode = 'expanded'
   const offline = sidebar.render()
-  assert.match(offline, /Disconnected/)
+  assert.match(offline, /Core offline/)
   assert.doesNotMatch(offline, /65535/)
   assert.match(screen('components/Sidebar.tsx', 'Sidebar', { mac: false }).render(), /Fixture profile.*System Proxy/)
 })

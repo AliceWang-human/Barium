@@ -3,7 +3,10 @@
 package engine
 
 import (
+	"context"
+	"errors"
 	"net"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -13,7 +16,86 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
+	"github.com/sagernet/sing/service"
 )
+
+func TestMacModeDNSServiceBindings(t *testing.T) {
+	// Mimic box.New: two service bindings share one underlying object.
+	native := &struct {
+		adapter.DNSRouter
+		adapter.DNSRuleSetUpdateValidator
+	}{}
+	reg := &modeRegistry{service.NewRegistry(), new(macModes)}
+	ctx := service.ContextWithRegistry(context.Background(), reg)
+	service.MustRegister[adapter.DNSRouter](ctx, native)
+	service.MustRegister[adapter.DNSRuleSetUpdateValidator](ctx, native)
+	router, ok := service.FromContext[adapter.DNSRouter](ctx).(*modeDNSRouter)
+	if !ok || router.DNSRouter != native || router.modes != reg.modes {
+		t.Fatal("mode routing is not attached to the DNS router")
+	}
+	if reg.Get((*adapter.DNSRuleSetUpdateValidator)(nil)) != native {
+		t.Fatal("mode routing replaced the native DNS rule-set validator")
+	}
+}
+
+func TestMacModeStartupErrors(t *testing.T) {
+	e := New(t.TempDir(), t.TempDir())
+	profiles := controller.RuntimeProfiles{ActiveID: 1}
+	raw := offlineModes()
+	invalid := offlineModes()
+	delete(invalid, "DIRECT")
+	if err := e.StartMacModes(invalid, "GLOBAL", controller.Defaults(), profiles); !errors.Is(err, ErrMacModesUnsupported) {
+		t.Fatalf("missing branch must allow standalone startup, got %v", err)
+	}
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	port := strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)
+	for mode, config := range raw {
+		raw[mode] = strings.Replace(config, `"listen_port":0`, `"listen_port":`+port, 1)
+	}
+	defer e.Stop()
+	err = e.StartMacModes(raw, "GLOBAL", controller.Defaults(), profiles)
+	if err == nil || errors.Is(err, ErrMacModesUnsupported) || !strings.Contains(err.Error(), port) || e.IsRunning() {
+		t.Fatalf("occupied listener should fail without a standalone fallback, got %v", err)
+	}
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.StartMacModes(raw, "GLOBAL", controller.Defaults(), profiles); err != nil {
+		t.Fatal(err)
+	}
+	if !e.SwitchMacMode("GLOBAL", "RULE", raw["GLOBAL"], raw["RULE"], 1) {
+		t.Fatal("live switching unavailable after freeing the port")
+	}
+}
+
+func TestMacModeRuleSetStartup(t *testing.T) {
+	// Inline and binary rule sets enter the same metadata validator.
+	// Exercise it even on builders without a packaged rules directory.
+	raw := offlineModes()
+	raw["RULE"] = strings.Replace(raw["RULE"], `"route":{`,
+		`"route":{"rule_set":[{"type":"inline","tag":"fixture","rules":[{"domain":"mode.invalid"}]}],`, 1)
+	for _, initial := range []string{"GLOBAL", "RULE"} {
+		t.Run(initial, func(t *testing.T) {
+			e := New(t.TempDir(), t.TempDir())
+			if err := e.StartMacModes(raw, initial, controller.Defaults(), controller.RuntimeProfiles{ActiveID: 1}); err != nil {
+				t.Fatal(err)
+			}
+			defer e.Stop()
+			router, ok := service.FromContext[adapter.DNSRouter](e.ctx).(*modeDNSRouter)
+			validator := service.FromContext[adapter.DNSRuleSetUpdateValidator](e.ctx)
+			if !ok || validator == nil || any(validator) != router.DNSRouter {
+				t.Fatal("rule-set validation must use sing-box's original DNS router")
+			}
+			if !e.SwitchMacMode(initial, "DIRECT", raw[initial], raw["DIRECT"], 1) {
+				t.Fatal("mode switch rejected with a loaded rule set")
+			}
+		})
+	}
+}
 
 // Offline transports give the same name a different answer per mode. The
 // test uses the real DNS router and both DNS handlers over in-memory pipes.

@@ -75,8 +75,13 @@ type modeRegistry struct {
 }
 
 func (r *modeRegistry) Register(key, value any) any {
-	if router, ok := value.(adapter.DNSRouter); ok {
-		value = &modeDNSRouter{router, r.modes}
+	// sing-box registers the same object as both DNSRouter and
+	// DNSRuleSetUpdateValidator. Only decorate the DNSRouter binding:
+	// rule-set loads and updates must reach the native validator.
+	if _, ok := key.(*adapter.DNSRouter); ok {
+		if router, valid := value.(adapter.DNSRouter); valid && router != nil {
+			value = &modeDNSRouter{router, r.modes}
+		}
 	}
 	return r.Registry.Register(key, value)
 }
@@ -181,16 +186,18 @@ func macModeConfig(raw map[string]string) (string, bool) {
 	return string(merged), err == nil
 }
 
-// StartMacModes is an optional optimization. A failure to prepare the other
-// modes must not prevent the selected standalone configuration from starting.
+// ErrMacModesUnsupported is returned only before starting any listener.
+// A real startup failure must not silently disable live mode switching.
+var ErrMacModesUnsupported = errors.New("incompatible outbound configurations")
+
 func (e *Engine) StartMacModes(raw map[string]string, initial string, external controller.Settings, profiles controller.RuntimeProfiles) error {
 	if !model.IsMacRelease() || external.Enabled || external.Native.Enabled || profiles.ActiveID <= 0 ||
 		(initial != "RULE" && initial != "GLOBAL") {
-		return errors.New("unsupported mode switch configuration")
+		return ErrMacModesUnsupported
 	}
 	merged, ok := macModeConfig(raw)
 	if !ok {
-		return errors.New("incompatible outbound configurations")
+		return ErrMacModesUnsupported
 	}
 	modes := &macModes{hashes: make(map[string][32]byte), profileID: profiles.ActiveID}
 	modes.current.Store(initial)

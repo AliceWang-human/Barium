@@ -16,7 +16,7 @@ const compiled = ts.transpile(source, {
   esModuleInterop: true
 })
 
-function fixture(platform = 'darwin', edition = 'lab') {
+function fixture(platform = 'darwin', edition = 'lab', files = new Map()) {
   const children = []
   const events = []
   const sockets = []
@@ -72,12 +72,30 @@ function fixture(platform = 'darwin', edition = 'lab') {
       if (id === '../shared/mac-lab.json') return require('../src/shared/mac-' + edition + '.json')
       if (id === '../shared/types') return {}
       if (id === 'node:fs') return {
+        constants: fs.constants,
+        openSync(file, flags) {
+          assert.ok(flags & fs.constants.O_NOFOLLOW)
+          if (!files.has(file)) throw new Error('missing')
+          return file
+        },
+        fstatSync(file) { return { isFile: () => true, size: files.get(file).length } },
+        closeSync() {},
+        writeFileSync(file, text, options) {
+          assert.equal(options.mode, 0o600)
+          assert.equal(options.flag, 'wx')
+          files.set(file, text)
+        },
+        renameSync(from, to) { files.set(to, files.get(from)); files.delete(from) },
         existsSync: p => !p.endsWith('endpoint.json') || !!state.endpoint,
         readFileSync(p) {
+          if (files.has(p)) return files.get(p)
           if (p.endsWith('background-endpoint.json') && state.endpoint) return JSON.stringify(state.endpoint)
           throw Object.assign(new Error('absent'), { code: 'ENOENT' })
         },
-        unlinkSync() { state.endpoint = null }
+        unlinkSync(file) {
+          if (file.endsWith('last-core-exit.json')) files.delete(file)
+          else state.endpoint = null
+        }
       }
       if (id === 'node:net') return {
         createConnection({ host, port }) {
@@ -100,6 +118,7 @@ function fixture(platform = 'darwin', edition = 'lab') {
             stdin: new PassThrough(),
             stdout: new PassThrough(),
             stderr: new PassThrough(),
+            crash() { this.stderr.emit('end'); this.emit('exit', 1) },
             kill(signal) { this.killed = signal },
             unref() { this.unreferenced = true }
           })
@@ -220,6 +239,75 @@ test('late output, error, and RPC response from an old child cannot affect its r
   assert.deepEqual(events.map(e => e.method), ['event/coreDisconnected', 'event/coreReconnected'])
 })
 
+test('post-ping EOF, panic and exit in any order retain one private diagnostic across restarts', async () => {
+  for (const order of ['out err exit', 'out exit err', 'err out exit', 'err exit out', 'exit out err', 'exit err out']) {
+    const files = new Map()
+    const { client, children, retries, state, events, tick } = fixture('darwin', 'release', files)
+    await client.connect()
+    state.blocked.add('core/start')
+    const failed = assert.rejects(client.call('core/start'), /mac_core_exit \(code 2\)/)
+    const child = children[0]
+    for (const event of order.split(' ')) {
+      if (event === 'out') child.stdout.end()
+      if (event === 'exit') child.emit('exit', 2, null)
+      if (event === 'err') {
+        child.stderr.write('panic: interface conversion: missing method ValidateRule')
+        child.stderr.end('SetMetadataUpdate private-node\n' + 'private-stack\n'.repeat(201))
+      }
+      await flush()
+    }
+    await failed
+    assert.equal(child.killed, undefined)
+    assert.deepEqual(retries.map(t => t.delay), [1000])
+    assert.deepEqual(events.map(e => e.method), ['event/coreDisconnected'])
+    const entries = await client.call('logs/recent')
+    assert.equal(entries.length, 1)
+    assert.equal(entries[0].level, 2)
+    assert.match(entries[0].message, /ValidateRuleSetMetadataUpdate.*code 2/)
+    assert.equal(children.length, 1)
+    assert.equal(files.size, 1)
+    assert.doesNotMatch(JSON.stringify([entries, events, [...files]]), /private-node|private-stack/)
+    await tick(1000)
+    assert.equal((await client.call('logs/recent'))[0].message, entries[0].message)
+    const reopened = fixture('darwin', 'release', files)
+    assert.equal(reopened.client.snapshotStderrLogs()[0].message, entries[0].message)
+    assert.equal(fixture('darwin', 'lab', files).client.snapshotStderrLogs().length, 0)
+    await reopened.client.call('logs/clear')
+    assert.equal(files.size, 0)
+  }
+})
+
+test('untrusted saved diagnostics never reach logs, even when the file is valid JSON', () => {
+  const files = new Map()
+  const client = fixture('darwin', 'release', files).client
+  for (const entry of [
+    { reason: 'constructor', status: 'code 2' },
+    { reason: 'panic', status: 'private-token' },
+    { reason: 'panic', status: 'code 2', timestampMs: -1 }
+  ]) {
+    files.set(client.exitFile, JSON.stringify({ timestampMs: 10, ...entry }))
+    assert.equal(fixture('darwin', 'release', files).client.snapshotStderrLogs().length, 0)
+  }
+})
+
+test('EOF cannot hang on undrained stderr and offline log access never starts a new core', async () => {
+  const { client, children, retries, tick } = fixture()
+  await client.connect()
+  children[0].stdout.end()
+  await flush()
+  await tick(150)
+  assert.equal(children[0].killed, 'SIGTERM')
+  assert.match((await client.call('logs/recent'))[0].message, /EOF/)
+  await client.call('logs/clear')
+  assert.equal((await client.call('logs/recent')).length, 0)
+  assert.deepEqual(retries.map(t => t.delay), [1000])
+  await tick(1000)
+  children[1].emit('exit', null, 'SIGABRT')
+  await tick(150)
+  assert.match((await client.call('logs/recent'))[0].message, /SIGABRT/)
+  assert.equal(children.length, 2)
+})
+
 test('rapid post-ping crashes back off, stop after five retries and permit manual recovery', async () => {
   const { client, tick, children, state, methods, retries } = fixture()
   await client.connect()
@@ -227,21 +315,22 @@ test('rapid post-ping crashes back off, stop after five retries and permit manua
   for (const delay of [1000, 2000, 4000, 8000, 16000]) {
     const child = children.at(-1)
     child.exitCode = 1
-    child.emit('exit', 1)
+    child.crash()
     child.stdin.emit('error', new Error('EPIPE'))
     assert.equal(child.killed, undefined)
     assert.deepEqual(retries.map(t => t.delay), [delay])
     await tick(delay)
   }
-  children.at(-1).emit('exit', 1)
+  children.at(-1).crash()
   assert.equal(retries.length, 0)
+  assert.equal((await client.call('logs/recent')).length, 6)
   await assert.rejects(client.call('state/get'), /disconnected/)
   assert.equal(children.length, 6)
   await client.reconnect()
   assert.equal(children.length, 7)
   assert.ok(!methods().includes('core/start'))
   state.now += 30_000
-  children.at(-1).emit('exit', 1)
+  children.at(-1).crash()
   assert.deepEqual(retries.map(t => t.delay), [1000])
   const stale = retries[0]
   await client.shutdown()
@@ -254,7 +343,7 @@ test('rapid post-ping crashes back off, stop after five retries and permit manua
 test('after all retries fail the existing dashboard start action still works', async () => {
   const { client, children, methods, tick, state, retries } = fixture()
   await client.connect()
-  children[0].emit('exit', 1)
+  children[0].crash()
   state.blocked.add('ping')
   for (const delay of [1000, 2000, 4000, 8000, 16000]) {
     await tick(delay)
@@ -271,7 +360,7 @@ test('after all retries fail the existing dashboard start action still works', a
 test('quit cancels a retry already waiting for its initial ping', async () => {
   const { client, children, tick, state, retries, events } = fixture()
   await client.connect()
-  children[0].emit('exit', 1)
+  children[0].crash()
   state.blocked.add('ping')
   await tick(1000)
   const queuedStart = assert.rejects(client.call('core/start'), /shutting down/)
@@ -286,12 +375,12 @@ test('stream replay interrupted by a crash never reports a successful reconnect'
   const { client, children, tick, state, events, retries } = fixture()
   await client.connect()
   await client.call('logs/setStream', { enabled: true })
-  children[0].emit('exit', 1)
+  children[0].crash()
   state.blocked.add('logs/setStream')
   await tick(1000)
-  children[1].emit('exit', 1)
+  children[1].crash()
   await flush()
-  assert.deepEqual(events.map(e => e.method), ['event/coreDisconnected', 'event/coreDisconnected'])
+  assert.deepEqual(events.map(e => e.method), ['event/log', 'event/coreDisconnected', 'event/log', 'event/coreDisconnected'])
   assert.deepEqual(retries.map(t => t.delay), [2000])
   state.blocked.clear()
   await tick(2000)
@@ -306,12 +395,12 @@ test('releaseLogStream is idempotent and never starts a disconnected child', asy
   assert.equal(requests.at(-1).params.enabled, false)
   assert.deepEqual(methods(), ['ping', 'logs/setStream', 'logs/setStream'])
   await client.call('logs/setStream', { enabled: true })
-  children[0].emit('exit', 1)
+  children[0].crash()
   await client.releaseLogStream()
   assert.equal(children.length, 1)
   await tick(1000)
   assert.equal(methods().at(-1), 'ping')
-  children[1].emit('exit', 1)
+  children[1].crash()
   await client.call('logs/setStream', { enabled: true })
   await client.call('logs/setStream', { enabled: false })
   await tick(2000)

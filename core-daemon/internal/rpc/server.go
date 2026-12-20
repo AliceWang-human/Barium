@@ -2284,9 +2284,9 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 		startErr = errMacStartCancelled
 	} else if modes != nil {
 		startErr = s.engine.StartMacModes(modes, settings.OutboundMode, effectiveController, profiles)
-		if startErr != nil && s.macStops.Load() == 0 {
-			// An optional branch may have become unavailable. Start only the
-			// requested configuration, with all its normal checks intact.
+		if errors.Is(startErr, engine.ErrMacModesUnsupported) && s.macStops.Load() == 0 {
+			// Fall back only when the configs cannot be combined. Retrying
+			// after a bind failure could silently replace the next live session.
 			startErr = s.engine.StartWithNetworkMode(built.ConfigJSON, effectiveController, profiles, settings.TunEnabled)
 		}
 	} else {

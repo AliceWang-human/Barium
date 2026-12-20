@@ -35,7 +35,12 @@ npm run dist:mac
 npm run dist:mac:release
 node scripts/check-public-package.mjs dist/release/mac-arm64/Barium.app
 node ../scripts/third_party.mjs --check
+stage=$(mktemp -d /private/tmp/barium-check.XXXXXXXX)
+ditto dist/release/mac-arm64/Barium.app "$stage/Barium.app"
+python3 -B ../scripts/test_mac_release_rules.py "$stage/Barium.app"
 ```
+
+发布前用 Python 3 在临时副本中跑三轮完整规则测试。每轮分别以全局和规则模式冷启动，核对内置规则、新连接的路由、已有连接的收发和停止后的端口释放。测试仅使用本机回环地址、自建测试节点和空白数据目录。测试后可删除本次创建的临时副本。
 
 正式版输出到 desktop/dist/release。正式版仅在使用系统代理或 TUN 时按需运行网络辅助程序。授权时在系统目录安装经校验的辅助程序（root:admin，04750），内核和界面继续以普通用户身份运行。程序通过继承的匿名套接字验证父进程，按连接管理权限，不注册常驻任务。构建本身不会安装服务、修改系统代理或启动客户端。构建脚本会校验辅助服务摘要，打包时须保留 LICENSE、NOTICE、COPYRIGHT.md 和第三方许可。
 

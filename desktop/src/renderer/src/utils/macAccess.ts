@@ -70,6 +70,15 @@ export function macInstallError(message: string, language?: string): string {
 
 export function macNetworkError(message: string, language?: string): string {
   const t = macText(language)
+  const exit = isMacDesktop && message.match(/mac_core_exit \((code \d+|SIG[A-Z0-9]+|EOF)\)/)
+  if (exit) {
+    const status = exit[1]
+    return t(
+      `内核异常退出（${status.replace('code ', '退出码 ')}）。请在「工具」中查看内核日志。`,
+      `核心異常結束（${status.replace('code ', '結束碼 ')}）。請在「工具」中查看核心日誌。`,
+      `Core exited unexpectedly (${status}). See the core logs in Tools.`
+    )
+  }
   if (isMacDesktop && message.includes('mac_start_cancelled')) return t(
     '已取消本次连接。', '已取消本次連線。', 'Connection attempt cancelled.'
   )

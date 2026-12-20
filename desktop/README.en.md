@@ -39,7 +39,12 @@ Run these commands from `desktop/`.
 npm run dist:mac:release
 node scripts/check-public-package.mjs dist/release/mac-arm64/Barium.app
 node ../scripts/third_party.mjs --check
+stage=$(mktemp -d /private/tmp/barium-check.XXXXXXXX)
+ditto dist/release/mac-arm64/Barium.app "$stage/Barium.app"
+python3 -B ../scripts/test_mac_release_rules.py "$stage/Barium.app"
 ```
+
+Before publishing, run three rounds of tests with the packaged rules. Each round starts a fresh core in Global and Rule modes and checks new routes, existing streams and port release on stop. The script uses Python 3, loopback fixtures and an empty temporary profile. You can remove the temporary app copy after testing.
 
 The output goes to `desktop/dist/release/`. The release app uses its network helper for System Proxy and TUN. Building the app does not install the service, change proxy settings, or launch the client. The build checks the helper's digest. Keep [LICENSE](../LICENSE), [NOTICE](../NOTICE), [COPYRIGHT.md](../COPYRIGHT.md), and [third-party notices](../THIRD_PARTY_NOTICES.txt) in the package.
 

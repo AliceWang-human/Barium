@@ -88,7 +88,7 @@ export const Sidebar: React.FC = () => {
   const activeMode = caps.tun && status?.tunActive ? 'TUN'
     : caps.systemProxy && status?.systemProxyActive ? strings.systemProxy
       : caps.systemProxy && status?.systemProxyWaiting ? strings.winBridgeWaitingTag : ''
-  const macStatus = offline ? strings.statusDisconnected : networkAction === 'stop' ? strings.statusDisconnecting
+  const macStatus = offline ? macText(settings?.language)('内核离线', '核心離線', 'Core offline') : networkAction === 'stop' ? strings.statusDisconnecting
     : power.cancel ? strings.statusConnecting : warning ? warning.label : isRunning
     ? activeMode || (Number.isInteger(status.mixedPort) && status.mixedPort >= 1024 && status.mixedPort <= 65535
       ? `127.0.0.1:${status.mixedPort}`
