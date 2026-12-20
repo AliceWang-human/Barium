@@ -494,7 +494,7 @@ func TestMacServiceProtocolErrors(t *testing.T) {
 	}
 }
 
-func TestMacServicePrincipalAndJob(t *testing.T) {
+func TestMacServicePrincipalAndLegacyFingerprint(t *testing.T) {
 	hash := strings.Repeat("ab", 20)
 	for _, uid := range []string{"", "0", "-1", "+501", "0501", " 501", "2147483648", "4294967296", "501;echo"} {
 		if _, err := principal(uid, hash); !errors.Is(err, macnet.ErrUnavailable) {
@@ -506,7 +506,7 @@ func TestMacServicePrincipalAndJob(t *testing.T) {
 			t.Fatal("accepted malformed identity")
 		}
 	}
-	for _, args := range [][]string{nil, {"install"}, {"serve", "501"}, {"serve", "501", hash, "extra"}, {"serve", "0", hash}, {"unknown", "0", hash}} {
+	for _, args := range [][]string{nil, {"install"}, {"serve", "501"}, {"serve", "501", hash}, {"session", "extra"}, {"session"}, {"serve", "501", hash, "extra"}, {"serve", "0", hash}, {"unknown", "0", hash}} {
 		if !errors.Is(run(args), macnet.ErrUnavailable) {
 			t.Fatalf("accepted invalid arguments %q", args)
 		}
@@ -537,6 +537,7 @@ func TestMacServicePingReportsExternalHandoff(t *testing.T) {
 	f.proxy = detachedProxy{f.proxy}
 	owner := f.connect(t)
 	owner.exchange(proxyFrame, replyOK)
+	owner.exchange(pingFrame, replyPending)
 	probe := f.connect(t)
 	probe.exchange(pingFrame, replyPending)
 	probe.wait()

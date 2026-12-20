@@ -7,7 +7,7 @@ import { basename, join, resolve } from 'node:path'
 import readline from 'node:readline'
 import { setTimeout as delay } from 'node:timers/promises'
 import { app } from 'electron'
-import { compareLogEntries, type CoreLogEntry, type PrivilegeStatus, type StateSnapshot } from '../shared/types'
+import { compareLogEntries, macNetworkAuthorized, type CoreLogEntry, type PrivilegeStatus, type StateSnapshot } from '../shared/types'
 import * as lab from '../shared/mac-lab.json'
 
 const isMacOS = process.platform === 'darwin'
@@ -770,7 +770,7 @@ export class CoreClient extends EventEmitter {
       if (snap.status.state !== 'STOPPED' || snap.status.tunActive || snap.status.systemProxyActive) {
         throw new Error('mac_network_busy')
       }
-      if (this.helperCurrent() && snap.privilege.serviceRunning) return snap.privilege
+      if (this.helperCurrent() && macNetworkAuthorized(snap.privilege)) return snap.privilege
       await new Promise<void>((resolve, reject) => {
         const child = spawn(setup, ['install'], {
           stdio: 'ignore', cwd: '/', shell: false, env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin' }
@@ -782,7 +782,7 @@ export class CoreClient extends EventEmitter {
       this.installedFingerprint = ''
       for (let n = 0; n < 50; n++) {
         const status = await this.sendRawCall<PrivilegeStatus>('privilege/status', {}, 3000)
-        if (status.serviceRunning && this.helperCurrent()) return status
+        if (macNetworkAuthorized(status) && this.helperCurrent()) return status
         await delay(150)
       }
       throw new Error('mac_network_install_failed')

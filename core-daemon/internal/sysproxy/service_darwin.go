@@ -33,7 +33,7 @@ type ServiceProxy struct {
 }
 
 func NewServiceProxy(dir string) (*ServiceProxy, error) {
-	if os.Getuid() != 0 || os.Geteuid() != 0 || !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
+	if os.Geteuid() != 0 || !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
 		return nil, errors.New("system proxy requires the root network service and its private directory")
 	}
 	info, err := os.Lstat(dir)

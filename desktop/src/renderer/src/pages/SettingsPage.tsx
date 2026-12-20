@@ -377,7 +377,7 @@ export const SettingsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
             valueText={
               updateState?.hasUpdate && updateState.release
                 ? updateState.release.latestTag
-                : `v${meta?.appVersion || (isMacDesktop ? '1.0.1' : '0.2.4')}`
+                : `v${meta?.appVersion || (isMacDesktop ? '1.0.2' : '0.2.4')}`
             }
             onClick={() => openUpdateCenter('app')}
           />

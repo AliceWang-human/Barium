@@ -200,8 +200,10 @@ test('Mac release mode prompts separate explicit installation from a status chec
     f.state.installPrivilege = () => assert.fail('unexpected Windows installation')
     f.state.manageMacService = action => calls.push(action)
     const text = f.render()
-    assert.match(text, /System permission service/)
-    assert.match(text, /macOS asks for administrator access/)
+    assert.match(text, /Network permissions/)
+    assert.match(text, /macOS administrator prompt/)
+    assert.match(text, /starts on demand and exits after restoring network settings/)
+    assert.match(text, /local port works without approval/)
     assert.match(text, mode === 'tun' ? /TUN/ : /System Proxy/)
     assert.ok(f.find('AppProxyPage'))
     assert.equal(f.find('PrismDialog').closeLabel, 'Close')
@@ -220,6 +222,21 @@ test('Mac release mode prompts separate explicit installation from a status chec
     f.render()
     assert.equal(f.find('PrismDialog'), undefined)
   }
+})
+
+test('old and unverified helpers require explicit reauthorization without claiming to run', () => {
+  const f = screen('components/MacNetworkService.tsx', 'MacNetworkService', { release: true })
+  const actions = []
+  f.state.manageMacService = action => actions.push(action)
+  Object.assign(f.state.privilege, { serviceInstalled: true, message: 'mac_network_update_required' })
+  const row = f.render()
+  assert.match(row, /Update required/)
+  assert.match(row, /Reauthorize/)
+  assert.doesNotMatch(row, /Not running|Revoke access|mac_network_/)
+  assert.equal(f.find('PrismSettingRow').subtitle, undefined)
+  assert.deepEqual(actions, [])
+  f.nodes.find(n => n.children === 'Reauthorize').onClick()
+  assert.deepEqual(actions, ['install'])
 })
 
 test('Mac release sidebar shows the actual mode, including the local fallback', () => {
@@ -300,7 +317,12 @@ test('Mac release permission row requires explicit confirmation and cannot revok
   f.state.status.state = 'STOPPED'
   f.state.status.serverInstanceId = 'A'
   f.render()
-  assert.equal(f.find('PrismSettingRow').title, '系统权限服务')
+  assert.equal(revoke().disabled, true)
+  assert.equal(f.find('PrismSettingRow').subtitle, '网络辅助程序运行中')
+  f.state.privilege.serviceRunning = false
+  assert.match(f.render(), /已授权/)
+  assert.equal(f.find('PrismSettingRow').title, '系统网络权限')
+  assert.equal(f.find('PrismSettingRow').subtitle, '辅助程序按需启动')
   assert.ok(f.find('PrismSettingRow').trailing)
   assert.equal(revoke().disabled, false)
   revoke().onClick()

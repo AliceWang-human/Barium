@@ -33,22 +33,6 @@ func peerUID(c *net.UnixConn) (uint32, error) {
 	return cred.Uid, nil
 }
 
-func dial() (*net.UnixConn, error) {
-	if !InstalledCore() {
-		return nil, ErrUnavailable
-	}
-	c, err := net.DialTimeout("unix", Socket, time.Second)
-	if err != nil {
-		return nil, ErrUnavailable
-	}
-	conn := c.(*net.UnixConn)
-	if uid, err := peerUID(conn); err != nil || uid != 0 {
-		c.Close()
-		return nil, ErrUnavailable
-	}
-	return conn, nil
-}
-
 func exchange(c *net.UnixConn, r Request) (int, error) {
 	if err := send(c, r); err != nil {
 		return -1, err
@@ -56,13 +40,30 @@ func exchange(c *net.UnixConn, r Request) (int, error) {
 	return readReply(c, r.Op == "open")
 }
 
-func Probe() error {
-	c, err := dial()
-	if err != nil {
-		return err
+// Idle status reads do not start a process. With a live proxy, use the
+// existing lease to detect a handoff without opening a second connection.
+func Probe(expected string) error {
+	g, err := coreGrant()
+	if err != nil || g.SHA256 != expected {
+		return ErrUnavailable
 	}
-	defer c.Close()
-	_, err = exchange(c, Request{Op: "ping"})
+	if !proxy.TryLock() {
+		return nil
+	}
+	defer proxy.Unlock()
+	if proxy.pending {
+		return ErrPending
+	}
+	if proxy.conn == nil {
+		return nil
+	}
+	_, err = exchange(proxy.conn, Request{Op: "ping"})
+	if err != nil && !errors.Is(err, ErrPending) {
+		proxy.conn.Close()
+		proxy.conn = nil
+		proxy.pending = true
+		return ErrPending
+	}
 	return err
 }
 

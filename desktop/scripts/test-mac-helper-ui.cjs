@@ -24,7 +24,7 @@ function load(file, mocks = {}, globals = {}) {
 }
 
 const missing = { platform: 'darwin', serviceInstalled: false, serviceRunning: false, tunReady: false }
-const ready = { platform: 'darwin', serviceInstalled: true, serviceRunning: true, tunReady: true }
+const ready = { platform: 'darwin', serviceInstalled: true, serviceRunning: false, tunReady: true }
 
 async function fixture(edition = 'release', network = { edition: 'release', systemProxy: true, tun: true }) {
   const calls = []
@@ -92,14 +92,78 @@ test('local connections and already authorized connections start and stop withou
     const status = { ...snapshot.status, state: 'STOPPED' }
     store.setState({ settings, status, privilege })
     api.reply = method => ({
-      settings, privilege, snapshotRevision: calls.length + 1,
+      settings, privilege: { ...privilege, serviceRunning: Boolean(mode && method === 'core/start') }, snapshotRevision: calls.length + 1,
       status: { ...status, state: method === 'core/start' ? 'RUNNING' : 'STOPPED' }
     })
     await get().toggleCore()
+    assert.equal(get().privilege.serviceRunning, Boolean(mode))
     await get().toggleCore()
+    assert.equal(get().privilege.serviceRunning, false)
     assert.deepEqual(calls, ['core/start', 'core/stop'])
     assert.equal(get().tunPromptOpen, false)
     assert.equal(get().status.state, 'STOPPED')
+  }
+})
+
+test('an old helper cannot authorize either mode and migration does not change the saved connection', async () => {
+  for (const mode of ['systemProxy', 'tun']) {
+    const { get, calls, store, snapshot, api } = await fixture()
+    const settings = { ...get().settings, [mode + 'Enabled']: true }
+    const status = { ...snapshot.status, state: 'STOPPED' }
+    const old = { ...ready, tunReady: false, message: 'mac_network_update_required' }
+    store.setState({ settings, status, privilege: old })
+    await get().toggleCore()
+    await get().manageMacService('revoke')
+    assert.equal(get().tunPromptTarget, mode)
+    assert.deepEqual(calls, [])
+    api.reply = () => ready
+    await get().manageMacService('install')
+    await get().manageMacService('install')
+    assert.deepEqual(calls, ['privilege/install', 'privilege/status'])
+    assert.equal(get().privilege, ready)
+    assert.equal(get().tunPromptOpen, false)
+    assert.equal(get().status, status)
+    assert.equal(get().settings, settings)
+  }
+})
+
+test('grants and revocations cannot race a live helper, recovery or network transition', async () => {
+  for (const action of ['install', 'revoke']) {
+    const { get, calls, store, snapshot } = await fixture()
+    const privilege = action === 'install' ? missing : ready
+    const status = { ...snapshot.status, state: 'STOPPED' }
+    for (const unsafe of [
+      { privilege: { ...privilege, serviceRunning: true } },
+      { privilege: { ...privilege, message: 'mac_network_recovery_pending' } },
+      { status: { ...status, macStopDeferred: true } }, { status: { ...status, proxyRecoveryPending: true } },
+      { status: { ...status, systemProxyActive: true } }, { status: { ...status, tunActive: true } },
+      { status: { ...status, state: 'STARTING' } }, { status: { ...status, state: 'STOPPING' } },
+      { macNetworkAction: 'start' }, { macNetworkAction: 'mode' }, { macNetworkAction: 'stop' }
+    ]) {
+      store.setState({ status, privilege, macNetworkAction: null, ...unsafe })
+      await get().manageMacService(action)
+    }
+    assert.deepEqual(calls, [])
+  }
+})
+
+test('menu authorization requests are only accepted for the current idle release mode', async () => {
+  for (const edition of ['release', 'lab']) {
+    const { get, store, api, calls, snapshot } = await fixture(edition)
+    const status = { ...snapshot.status, state: 'STOPPED' }
+    const request = mode => api.event({ method: 'event/macGrantRequested', params: mode })
+    store.setState({ settings: { ...snapshot.settings, tunEnabled: true } })
+    request('tun')
+    assert.equal(get().tunPromptOpen, false)
+    store.setState({ status, privilege: ready })
+    request('tun')
+    assert.equal(get().tunPromptOpen, false)
+    store.setState({ privilege: missing })
+    request('systemProxy')
+    assert.equal(get().tunPromptOpen, false)
+    request('tun')
+    assert.equal(get().tunPromptOpen, edition === 'release')
+    assert.deepEqual(calls, [])
   }
 })
 
@@ -138,7 +202,7 @@ test('Lab, incompatible and disconnected cores cannot install or check the servi
 test('cancellation and installer failures remain retryable without echoing raw diagnostics', async () => {
   for (const [code, label] of [
     ['mac_network_install_location', /\/Applications\/Barium\.app/], ['mac_network_busy', /in use/],
-    ['mac_network_install_failed', /did not finish/], ['cancelled', /did not finish/]
+    ['mac_network_admin_required', /administrator account/], ['mac_network_install_failed', /did not finish/], ['cancelled', /did not finish/]
   ]) {
     const { api, get, calls } = await fixture()
     get().openTunPrompt('tun')
@@ -157,7 +221,8 @@ test('cancellation and installer failures remain retryable without echoing raw d
 })
 
 test('a successful install RPC alone cannot mark a service ready', async () => {
-  for (const stale of [missing, { ...ready, serviceRunning: false }, { ...ready, tunReady: false }, { ...ready, platform: 'win32' }]) {
+  for (const stale of [missing, { ...ready, serviceInstalled: false }, { ...ready, tunReady: false },
+    { ...ready, message: 'mac_network_update_required' }, { ...ready, platform: 'win32' }]) {
     const { get, api, calls } = await fixture()
     api.reply = method => method === 'privilege/install' ? ready : stale
     get().openTunPrompt('tun')
@@ -252,7 +317,8 @@ test('revocation denies Lab and never claims success on a stale service or a can
       assert.ok(get().macServiceIssue)
       assert.doesNotMatch(get().macServiceIssue, /private|mac_network/)
     }
-    assert.equal(get().privilege.serviceRunning, true)
+    assert.equal(get().privilege.tunReady, true)
+    assert.equal(get().privilege.serviceRunning, false)
     assert.equal(get().macServiceAction, null)
   }
 })

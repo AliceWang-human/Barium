@@ -1,4 +1,4 @@
-import { desktopNetwork, type AppSettings, type CoreStatus, type PrivilegeStatus } from '@shared/types'
+import { desktopNetwork, macNetworkAuthorized, type AppSettings, type CoreStatus, type PrivilegeStatus } from '@shared/types'
 import { isMacDesktop, macEdition } from '@/utils/identity'
 
 export function macText(language = 'ZH_CN') {
@@ -46,20 +46,25 @@ export function macStateError(message: string | undefined, language = 'SYSTEM'):
 export function macInstallError(message: string, language?: string): string {
   const t = macText(language)
   if (message.includes('mac_network_recovery_pending')) return macNetworkError('mac_network_recovery_pending', language)
+  if (message.includes('mac_network_admin_required')) return t(
+    '当前账户不属于 Mac 管理员组。请使用管理员账户授权，或只使用本地端口。',
+    '目前帳號不屬於 Mac 管理員群組。請使用管理員帳號授權，或只使用本機連接埠。',
+    'Sign in with a Mac administrator account to grant access, or use the local port only.'
+  )
   if (message.includes('mac_network_install_location')) return t(
-    '请将正式版 Barium 移到 /Applications/Barium.app，从该位置打开后再安装系统权限服务。',
-    '請將正式版 Barium 移到 /Applications/Barium.app，從該位置開啟後再安裝系統權限服務。',
-    'Move the release version to /Applications/Barium.app and open it there to install the system permission service.'
+    '请将正式版 Barium 移到 /Applications/Barium.app，从该位置打开后再授权。',
+    '請將正式版 Barium 移到 /Applications/Barium.app，從該位置開啟後再授權。',
+    'Move Barium to /Applications/Barium.app and open it there to authorize network access.'
   )
   if (message.includes('mac_network_busy')) return t(
-    '系统权限服务正在使用中，无法替换。请保持当前网络，等 Barium 安全退出后再更新。',
-    '系統權限服務正在使用中，無法替換。請保留目前的連線，等 Barium 安全結束後再更新。',
-    'The system permission service is in use and cannot be replaced. Keep your current connection and retry after Barium has stopped safely.'
+    '网络辅助程序正在使用中。请在 Barium 断开并恢复网络设置后重试。',
+    '網路輔助程式正在使用中。請等 Barium 中斷連線並復原網路設定後再試。',
+    'The network helper is in use. Retry after Barium disconnects and restores network settings.'
   )
   return t(
-    '未完成系统权限服务安装。请重新检查服务状态，或再次安装并在 macOS 提示时授权。',
-    '未完成系統權限服務安裝。請重新檢查服務狀態，或再次安裝並在 macOS 提示時授權。',
-    'Installation did not finish. Check the service status or retry and authorize installation when macOS asks.'
+    '未完成网络授权。请重新检查权限，或重试并在 macOS 提示时授权。',
+    '未完成網路授權。請重新檢查權限，或再試一次並在 macOS 提示時授權。',
+    'Authorization did not finish. Check permissions or try again and approve the macOS prompt.'
   )
 }
 
@@ -85,20 +90,25 @@ export function macNetworkError(message: string, language?: string): string {
     'Another app has enabled a system proxy. Keep your current connection by turning off System Proxy and TUN in Barium and using the local port.'
   )
   if (message.includes('mac_network_install_') || message.includes('mac_network_busy')) return macInstallError(message, language)
+  if (message.includes('mac_network_update_required')) return t(
+    '请重新授权以更新网络辅助程序。更新后，辅助程序仅在使用系统代理或 TUN 时启动。',
+    '請重新授權以更新網路輔助程式。更新後，輔助程式只在使用系統代理或 TUN 時啟動。',
+    'Reauthorize to update the network helper. It will start only when you use System Proxy or TUN.'
+  )
   if (message.includes('mac_tun_authorization_required') || message.includes('mac_network_service_required')) return t(
-    '系统权限服务尚未就绪。请在设置中安装或重新检查系统权限服务。仍可使用本地端口。',
-    '系統權限服務尚未就緒。請在設定中安裝或重新檢查系統權限服務。仍可使用本機連接埠。',
-    'The system permission service is unavailable. Install or check it in Settings. You can still use the local port.'
+    '请在设置中授予网络权限。仅使用本地端口无需授权。',
+    '請在設定中授予網路權限。只用本機連接埠無須授權。',
+    'Grant network access in Settings. The local port works without authorization.'
   )
   if (message.includes('mac_tun_start_failed')) return t(
-    '无法启动 TUN。请检查系统权限服务状态以及网卡、路由和 DNS 设置。',
-    '無法啟動 TUN。請檢查系統權限服務狀態以及網路介面、路由和 DNS 設定。',
-    'Could not start TUN. Check the system permission service, interface, routes and DNS settings.'
+    '无法启动 TUN。请检查网络权限以及网卡、路由和 DNS 设置。',
+    '無法啟動 TUN。請檢查網路權限以及網路介面、路由和 DNS 設定。',
+    'Could not start TUN. Check network permissions, interface, routes and DNS settings.'
   )
   if (message.includes('mac_network_disconnected')) return t(
-    '已与系统权限服务断开连接。请在设置中重新检查服务状态。',
-    '已與系統權限服務中斷連線。請在設定中重新檢查服務狀態。',
-    'Lost contact with the system permission service. Check its status in Settings.'
+    '已与网络辅助程序断开连接。请检查网络设置后重试。',
+    '已與網路輔助程式中斷連線。請檢查網路設定後再試。',
+    'Lost contact with the network helper. Check network settings and retry.'
   )
   if (message.includes('mac_network_recovery_pending')) return t(
     '网络设置尚未恢复。请检查 macOS 网络设置后重试。',
@@ -188,34 +198,37 @@ export function macServiceRecovering(privilege: PrivilegeStatus | null) {
   return privilege?.message === 'mac_network_recovery_pending'
 }
 
-export function canRevokeMacService(status: CoreStatus | null, privilege: PrivilegeStatus | null, action: MacNetworkAction) {
+// A local listener can keep running during a grant. Never replace or remove
+// the helper while a mode transition or network recovery is in progress.
+function macHelperIdle(status: CoreStatus | null, privilege: PrivilegeStatus | null, action: MacNetworkAction) {
   return macEdition === 'release' && status?.macNetwork?.edition === 'release' &&
-    status.state === 'STOPPED' && !status.proxyRecoveryPending && !status.macStopDeferred && !status.systemProxyActive &&
-    !status.systemProxyWaiting && !status.tunActive && !action && macModeReady(privilege, 'tun')
+    (status.state === 'STOPPED' || status.state === 'RUNNING') &&
+    !status.proxyRecoveryPending && !status.macStopDeferred && !status.systemProxyActive &&
+    !status.systemProxyWaiting && !status.tunActive && !action && privilege?.platform === 'darwin' &&
+    privilege.serviceRunning === false && !macServiceRecovering(privilege)
+}
+
+export function canInstallMacService(status: CoreStatus | null, privilege: PrivilegeStatus | null, action: MacNetworkAction) {
+  return macHelperIdle(status, privilege, action) && !macNetworkAuthorized(privilege)
+}
+
+export function canRevokeMacService(status: CoreStatus | null, privilege: PrivilegeStatus | null, action: MacNetworkAction) {
+  return status?.state === 'STOPPED' && macHelperIdle(status, privilege, action) && macNetworkAuthorized(privilege)
 }
 
 export function macRevokeError(message: string, language?: string) {
   const t = macText(language)
   if (message.includes('mac_network_busy')) return t(
-    '系统权限服务正在使用中。请先断开 Barium，再撤销权限。',
-    '系統權限服務正在使用中。請先中斷 Barium，再撤銷權限。',
-    'The service is in use. Disconnect Barium before revoking access.')
+    '网络辅助程序正在使用中。请先断开 Barium，再撤销权限。',
+    '網路輔助程式正在使用中。請先中斷 Barium，再撤銷權限。',
+    'The network helper is in use. Disconnect Barium before revoking access.')
   if (message.includes('mac_network_revoked_preferences_failed')) return t(
     '权限已撤销，但未能保存模式。请手动关闭 Barium 的系统代理和 TUN 开关。',
     '權限已撤銷，但無法儲存模式。請手動關閉 Barium 的系統代理和 TUN 開關。',
     'Access was revoked, but the mode could not be saved. Turn off System Proxy and TUN in Barium.')
   if (/mac_(?:network|proxy)_recovery_pending|mac_network_install_location/.test(message)) return macNetworkError(message, language)
-  return t('未能确认权限已撤销。请检查服务状态后重试。', '無法確認權限已撤銷。請檢查服務狀態後重試。',
-    'Could not verify that access was revoked. Check the service status and retry.')
-}
-
-export function canInstallMacService(privilege: PrivilegeStatus | null) {
-  return privilege?.platform === 'darwin' && !privilege.serviceRunning && !macServiceRecovering(privilege)
-}
-
-export function macModeReady(privilege: PrivilegeStatus | null, mode: MacMode) {
-  return privilege?.platform === 'darwin' && privilege.serviceInstalled === true &&
-    privilege.serviceRunning === true && !macServiceRecovering(privilege) && (mode !== 'tun' || privilege.tunReady === true)
+  return t('未能确认权限已撤销。请检查网络权限后重试。', '無法確認權限已撤銷。請檢查網路權限後再試。',
+    'Could not verify that access was revoked. Check network permissions and retry.')
 }
 
 interface AccessState {
@@ -236,7 +249,7 @@ export function modeRequest(state: AccessState, mode: MacMode) {
   return {
     mode,
     macCommandId: state.macCommandId,
-    ready: macModeReady(privilege, mode),
+    ready: macNetworkAuthorized(privilege),
     recovery: Boolean(status.proxyRecoveryPending || status.macStopDeferred),
     stopping: Boolean(status.macStopDeferred),
     running: status.state === 'RUNNING',

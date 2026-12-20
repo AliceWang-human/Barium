@@ -1,11 +1,11 @@
 import { defaultMixedPort, isMacDesktop, macEdition } from '@/utils/identity'
 import {
-  canInstallMacService, canRevokeMacService, macInstallError, macRevokeError, macModeReady, macNetworkError, macPowerState, macProxyWarning,
+  canInstallMacService, canRevokeMacService, macInstallError, macRevokeError, macNetworkError, macPowerState, macProxyWarning,
   macServiceRecovering, macStateError, macText, type MacMode, type MacNetworkAction
 } from '@/utils/macAccess'
 import { create } from 'zustand'
 import { resolveStrings } from '@/i18n/strings'
-import { canSelectMacProfile, compareLogEntries, desktopNetwork, SnapshotVersionGuard } from '@shared/types'
+import { canSelectMacProfile, compareLogEntries, desktopNetwork, macGrantNeeded, macNetworkAuthorized, SnapshotVersionGuard } from '@shared/types'
 import type {
   ActiveConnection,
   AppBundleInfo,
@@ -861,6 +861,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         if (ev.method === 'event/stateSync') {
           if (isMacDesktop && coreDisconnected) return
           get().applySnapshot(ev.params as StateSnapshot)
+        } else if (ev.method === 'event/macGrantRequested') {
+          const { status, privilege, settings, macNetworkAction, macServiceAction } = get()
+          if (status?.state !== 'STOPPED' || status.proxyRecoveryPending || macNetworkAction || macServiceAction) return
+          const mode = macGrantNeeded(macEdition, settings, status, privilege)
+          if (mode && mode === ev.params) get().openTunPrompt(mode)
         } else if (ev.method === 'event/systemProxyCheck') {
           set({ systemProxyCheck: ev.params as SystemProxyCheck })
         } else if (ev.method === 'event/tailscaleStatus') {
@@ -1126,12 +1131,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         rendered.settings.mixedPort !== settings?.mixedPort ||
         rendered.settings.selectedProfileId !== settings?.selectedProfileId
       )) return
-      if (macEdition === 'release' && !stop) {
-        const mode = settings?.tunEnabled ? 'tun' : settings?.systemProxyEnabled ? 'systemProxy' : null
-        if (mode && desktopNetwork(macEdition, status?.macNetwork)[mode] && !macModeReady(privilege, mode)) {
-          return get().openTunPrompt(mode)
-        }
-      }
+      const grant = !stop && macGrantNeeded(macEdition, settings, status, privilege)
+      if (grant) return get().openTunPrompt(grant)
       set({ macCommandId: command, macNetworkAction: stop ? 'stop' : 'start', dismissedMacRecovery: null,
         ...(stop && cancelMacEgress()) })
     }
@@ -2188,7 +2189,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const caps = desktopNetwork(macEdition, status?.macNetwork)
     if (macEdition !== 'release' || coreDisconnected || macServiceAction || (!caps.systemProxy && !caps.tun)) return
     const mode = caps.tun ? 'tun' : 'systemProxy'
-    if (action === 'install' && (!canInstallMacService(privilege) || status?.proxyRecoveryPending)) return
+    if (action === 'install' && !canInstallMacService(status, privilege, get().macNetworkAction)) return
     if (action === 'revoke' && !canRevokeMacService(status, privilege, get().macNetworkAction)) return
     const epoch = connectionEpoch
     const valid = () => epoch === connectionEpoch && !get().coreDisconnected &&
@@ -2234,18 +2235,18 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       if (current?.platform !== 'darwin') throw new Error('Unexpected platform')
       set({ privilege: current })
       const t = macText(get().settings?.language)
-      if (macModeReady(current, mode)) {
+      if (macNetworkAuthorized(current)) {
         get().closeTunPrompt()
-        get().toast(t('系统权限服务已就绪', '系統權限服務已就緒', 'System permission service is ready'), 'success')
+        get().toast(t('已授予网络权限', '已授予網路權限', 'Network access authorized'), 'success')
       } else if (!macServiceRecovering(current)) {
-        set({ macServiceIssue: t('系统权限服务尚未就绪，请稍后重新检查。', '系統權限服務尚未就緒，請稍後重新檢查。',
-          'The system permission service is not ready. Check again shortly.') })
+        set({ macServiceIssue: macNetworkError(current.message === 'mac_network_update_required'
+          ? current.message : 'mac_network_service_required', get().settings?.language) })
       }
     } catch (err) {
       if (!valid()) return
       const language = get().settings?.language
       set({ macServiceIssue: installing ? macInstallError(String((err as Error)?.message || ''), language)
-        : macText(language)('无法检查系统权限服务，请重试。', '無法檢查系統權限服務，請重試。', 'Unable to check the system permission service. Try again.') })
+        : macText(language)('无法检查网络权限，请重试。', '無法檢查網路權限，請重試。', 'Could not check network permissions. Try again.') })
     } finally {
       if (epoch === connectionEpoch) set({ macServiceAction: null })
     }

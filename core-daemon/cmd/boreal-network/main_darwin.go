@@ -1,6 +1,6 @@
 //go:build darwin && mac_release
 
-// The launch daemon has no user store, keychain, subscription reader or
+// The single-session helper has no user store, keychain, subscription reader or
 // general RPC endpoint. Only the fixed network protocol is accepted.
 package main
 
@@ -8,7 +8,6 @@ import (
 	"errors"
 	"net"
 	"os"
-	"os/signal"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -82,6 +81,9 @@ func (s *service) runLease(c *net.UnixConn, first macnet.Request) (result error,
 	defer s.owner.Unlock()
 	unlock, err := s.lock()
 	if err != nil {
+		if errors.Is(err, macnet.ErrUnavailable) {
+			return macnet.ErrUnavailable, true
+		}
 		return macnet.ErrBusy, true
 	}
 	defer unlock()
@@ -106,9 +108,8 @@ func (s *service) runLease(c *net.UnixConn, first macnet.Request) (result error,
 	}
 }
 
-// A live session owns both locks, so the background recovery tick cannot
-// operate while the owner is waiting for a close reply. Retry here with
-// fresh settings instead. A persistent conflict is never forced through.
+// Retry with fresh settings while still holding both locks. A persistent
+// conflict is never forced through.
 func (s *service) closeProxy() bool {
 	started := time.Now()
 	for _, pause := range [...]time.Duration{0, 100 * time.Millisecond, 300 * time.Millisecond} {
@@ -142,6 +143,10 @@ func (s *service) proxySession(c *net.UnixConn, r macnet.Request) bool {
 				result = macnet.ErrProxy
 			} else {
 				s.pending.Store(false)
+			}
+		case "ping":
+			if health, ok := s.proxy.(interface{ Healthy() bool }); s.pending.Load() || (ok && !health.Healthy()) {
+				result = macnet.ErrPending
 			}
 		case "close":
 			if s.closeProxy() {
@@ -216,9 +221,26 @@ func (s *service) tunSession(c *net.UnixConn, config macnet.TunConfig) (result e
 	return nil, false
 }
 
-func serve(uid uint32, hash string) error {
+// Only a signed parent holding the other end of fd 3 may request a lease.
+// Reject generic invocations, old launchd arguments and inherited sockets
+// from an unrelated process before reading any network preferences.
+func session() error {
 	exe, err := os.Executable()
-	if err != nil || exe != macnet.Tool {
+	parent := os.Getppid()
+	if err != nil || exe != macnet.Tool || os.Getuid() == 0 || parent <= 1 {
+		return macnet.ErrUnavailable
+	}
+	grant, err := macnet.ReadGrant()
+	if err != nil {
+		return err
+	}
+	c, err := macnet.SessionConn(3)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	pid, err := macnet.CheckPeer(c, grant.UID, grant.CoreHash)
+	if err != nil || pid != parent || os.Getppid() != parent {
 		return macnet.ErrUnavailable
 	}
 	owner, err := sysproxy.NewServiceProxy(stateDir)
@@ -230,94 +252,58 @@ func serve(uid uint32, hash string) error {
 		if err != nil {
 			return nil, err
 		}
+		// A revoke or upgrade can race the child launch. Bind the lease
+		// to the same grant again while holding the installation lock.
+		if current, err := macnet.ReadGrant(); err != nil || current != grant {
+			f.Close()
+			return nil, macnet.ErrUnavailable
+		}
 		return func() { f.Close() }, nil
 	}}
-	// A bootstrap may overlap the final milliseconds of the install lock.
-	s.recover()
-	if info, e := os.Lstat(macnet.Socket); e == nil {
-		if info.Mode()&os.ModeSocket == 0 {
-			return macnet.ErrUnavailable
+	s.handle(c)
+	// EOF already closes TUN and restores our proxy. Give transient cleanup
+	// failures bounded retries, then leave the journal for the next lease.
+	for _, pause := range []time.Duration{150 * time.Millisecond, 500 * time.Millisecond, time.Second} {
+		if !s.pending.Load() {
+			return nil
 		}
-		if err = os.Remove(macnet.Socket); err != nil {
-			return err
-		}
-	} else if !errors.Is(e, os.ErrNotExist) {
-		return e
+		time.Sleep(pause)
+		s.recover()
 	}
-	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: macnet.Socket, Net: "unix"})
-	if err != nil {
-		return err
+	if s.pending.Load() {
+		return macnet.ErrPending
 	}
-	defer l.Close()
-	if err = os.Chown(macnet.Socket, int(uid), -1); err != nil {
-		return err
-	}
-	if err = os.Chmod(macnet.Socket, 0600); err != nil {
-		return err
-	}
-	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, syscall.SIGTERM, os.Interrupt)
-	defer signal.Stop(stop)
-	go func() {
-		tick := time.NewTicker(5 * time.Second)
-		defer tick.Stop()
-		for {
-			select {
-			case <-stop:
-				l.Close()
-				return
-			case <-tick.C:
-				if s.pending.Load() {
-					s.recover()
-				}
-			}
-		}
-	}()
-	slots := make(chan struct{}, 8)
-	for {
-		c, err := l.AcceptUnix()
-		if err != nil {
-			return err
-		}
-		select {
-		case slots <- struct{}{}:
-			go func() {
-				defer func() { <-slots }()
-				if _, err := macnet.CheckPeer(c, uid, hash); err != nil {
-					c.Close()
-					return
-				}
-				s.handle(c)
-			}()
-		default:
-			c.Close()
-		}
-	}
+	return nil
 }
 
 func run(args []string) error {
-	if os.Getuid() != 0 || os.Geteuid() != 0 || len(args) != 3 || (args[0] != "serve" && args[0] != "install" && args[0] != "revoke") {
+	if os.Geteuid() != 0 {
+		return macnet.ErrUnavailable
+	}
+	syscall.Umask(0077)
+	os.Clearenv()
+	if err := os.Chdir("/"); err != nil {
+		return err
+	}
+	if len(args) == 1 && args[0] == "session" {
+		return session()
+	}
+	// The installed setuid file cannot grant, change or revoke authority.
+	// These operations require a separate system administrator prompt.
+	if os.Getuid() != 0 || len(args) != 3 || (args[0] != "install" && args[0] != "revoke") {
 		return macnet.ErrUnavailable
 	}
 	uid, err := principal(args[1], args[2])
 	if err != nil {
 		return err
 	}
-	syscall.Umask(0077)
 	if args[0] == "revoke" {
 		return revoke(uid, args[2])
 	}
 	if err = secureDir(stateDir, true); err != nil {
 		return err
 	}
-	switch args[0] {
-	case "install":
-		return install(uid, args[2])
-	case "serve":
-		return serve(uid, args[2])
-	default:
-		return macnet.ErrUnavailable
-	}
+	return install(uid, args[2])
 }
 
 func main() {

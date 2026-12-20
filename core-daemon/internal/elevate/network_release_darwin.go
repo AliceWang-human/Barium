@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -26,15 +27,6 @@ var helperSHA256 string
 
 const helperSource = "/Applications/Barium.app/Contents/Resources/bin/boreal-network"
 
-// These pins belong to the original signed phase 11 core. The setup tool
-// must never grant its own code identity access to the privileged service.
-const (
-	phase11Setup    = helperSource + "-setup"
-	phase11CoreSize = 66989504
-	phase11CoreSHA  = "afdd13f3e8a1dfa805d8a98f8df4a158f33e8b2490437ee61b04612db0c42a41"
-	phase11CDHash   = "483d66f36efec989771093b914afbf18f9d1d3a3"
-)
-
 var (
 	installFailure  = errors.New("mac_network_install_failed")
 	revokeFailure   = errors.New("mac_network_revoke_failed")
@@ -43,26 +35,33 @@ var (
 	lowerHex        = regexp.MustCompile("^[0-9a-f]+$")
 )
 
+func probeGrant() error { return macnet.Probe(helperSHA256) }
+
 func serviceStatus(st model.PrivilegeStatus) model.PrivilegeStatus {
 	st.TunReady = false
 	if !macnet.InstalledCore() {
 		st.Message = errMacAuthorization.Error()
 		return st
 	}
-	st.ServiceInstalled = false
-	if f, e := os.Lstat(macnet.Tool); e == nil && f.Mode().IsRegular() {
-		st.ServiceInstalled = true
-	}
-	st.Message = macnet.ErrUnavailable.Error()
-	err := macnet.Probe()
-	if err == nil || errors.Is(err, macnet.ErrPending) {
-		st.ServiceRunning = true
-		st.ServiceInstalled = true
-		st.TunReady = err == nil
+	f, err := os.Lstat(macnet.Tool)
+	installed := err == nil && f.Mode().IsRegular()
+	return grantStatus(st, installed, macnet.Running(), probeGrant())
+}
+
+func grantStatus(st model.PrivilegeStatus, installed, running bool, err error) model.PrivilegeStatus {
+	st.ServiceInstalled = installed
+	st.ServiceRunning = running
+	st.MacSetuidGranted = installed && (err == nil || errors.Is(err, macnet.ErrPending))
+	st.TunReady = st.MacSetuidGranted && err == nil
+	switch {
+	case !installed:
+		st.Message = macnet.ErrUnavailable.Error()
+	case errors.Is(err, macnet.ErrPending):
+		st.Message = macnet.ErrPending.Error()
+	case err != nil:
+		st.Message = "mac_network_update_required"
+	default:
 		st.Message = ""
-		if err != nil {
-			st.Message = err.Error()
-		}
 	}
 	return st
 }
@@ -70,7 +69,7 @@ func serviceStatus(st model.PrivilegeStatus) model.PrivilegeStatus {
 // No caller-controlled files or shell arguments. Stage via a byte copy in
 // a private root directory, then verify that exact copy before execution.
 // Replacing a file under /Applications during the prompt cannot swap the
-// privileged executable. The daemon independently pins this client's CDHash.
+// privileged executable. The helper independently pins this client's CDHash.
 func installCommand(uid int, cdhash, digest string) (string, error) {
 	return serviceCommand("install", uid, cdhash, digest)
 }
@@ -96,12 +95,18 @@ echo '%s  helper' | /usr/bin/shasum -a 256 -c - >/dev/null
 }
 
 const authorizeScript = `on run argv
- do shell script (item 1 of argv) with administrator privileges with prompt "Barium 需要安装系统权限服务，以便使用系统代理和 TUN。"
+ do shell script (item 1 of argv) with administrator privileges with prompt "授权 Barium 在使用系统代理或 TUN 时启动网络辅助程序。断开后辅助程序将退出。"
 end run`
 
 const revokeScript = `on run argv
- do shell script (item 1 of argv) with administrator privileges with prompt "撤销 Barium 的系统权限并卸载辅助服务。系统代理和 TUN 将无法使用，直到重新授权。"
+ do shell script (item 1 of argv) with administrator privileges with prompt "撤销 Barium 的系统权限并移除网络辅助程序。系统代理和 TUN 将无法使用，直到重新授权。"
 end run`
+
+// The installed helper is executable only by root and the admin group.
+// Avoid leaving a grant that the requesting account cannot use.
+func canExecuteHelper(gid int, groups []int) bool {
+	return gid == macnet.AdminGID || slices.Contains(groups, macnet.AdminGID)
+}
 
 func RequestInstallService(executable, _, _ string) error {
 	if executable == "" {
@@ -114,8 +119,12 @@ func RequestInstallService(executable, _, _ string) error {
 		return macnet.ErrBusy
 	}
 	defer installMu.Unlock()
-	if err := macnet.Probe(); err == nil || errors.Is(err, macnet.ErrPending) {
+	if err := probeGrant(); err == nil || errors.Is(err, macnet.ErrPending) {
 		return err
+	}
+	groups, err := os.Getgroups()
+	if err != nil || !canExecuteHelper(os.Getgid(), groups) {
+		return errors.New("mac_network_admin_required")
 	}
 	hash, err := macnet.SelfHash()
 	if err != nil {
@@ -133,13 +142,8 @@ func RequestInstallService(executable, _, _ string) error {
 	if err := authorizeInstall(ctx, command); err != nil {
 		return err
 	}
-	for i := 0; i < 50 && ctx.Err() == nil; i++ {
-		if err = macnet.Probe(); err == nil {
-			return nil
-		}
-		time.Sleep(150 * time.Millisecond)
-	}
-	if errors.Is(err, macnet.ErrPending) {
+	// The installer publishes its grant atomically before returning.
+	if err = probeGrant(); err == nil || errors.Is(err, macnet.ErrPending) {
 		return err
 	}
 	return installFailure
@@ -154,7 +158,7 @@ func RequestUninstallService(executable string) error {
 	if executable != macnet.Core || !macnet.InstalledCore() {
 		return installLocation
 	}
-	return requestRevoke(os.Getuid(), helperSHA256, macnet.Probe, macnet.SelfHash, verifyInstallBinary, authorizeRevoke)
+	return requestRevoke(os.Getuid(), helperSHA256, probeGrant, macnet.SelfHash, verifyInstallBinary, authorizeRevoke)
 }
 
 func requestRevoke(uid int, digest string, probe func() error, identity func() (string, error),
@@ -179,37 +183,11 @@ func requestRevoke(uid int, digest string, probe func() error, identity func() (
 	return authorize(ctx, command)
 }
 
-// RequestPhase11HelperInstall is the one-shot update path for the existing
-// core. Only that core can probe the job, including after a successful install.
+// The original phase 11 core can only dial a launchd socket. Replacing
+// that install with an inherited-fd helper would strand the old client.
+// Require a complete, matching app upgrade instead of a helper-only patch.
 func RequestPhase11HelperInstall() error {
-	exe, err := os.Executable()
-	if err != nil {
-		return installLocation
-	}
-	return installPhase11(exe, os.Getuid(), os.Geteuid(), helperSHA256, verifyInstallBinary, authorizeInstall)
-}
-
-func installPhase11(exe string, uid, euid int, digest string, verify func(string, string, int64) error, authorize func(context.Context, string) error) error {
-	if exe != phase11Setup || uid <= 0 || uid != euid {
-		return installLocation
-	}
-	if !installMu.TryLock() {
-		return macnet.ErrBusy
-	}
-	defer installMu.Unlock()
-	command, err := installCommand(uid, phase11CDHash, digest)
-	if err != nil {
-		return err
-	}
-	if err := verify(macnet.Core, phase11CoreSHA, phase11CoreSize); err != nil {
-		return err
-	}
-	if err := verify(helperSource, digest, 0); err != nil {
-		return err
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-	return authorize(ctx, command)
+	return errors.New("mac_network_full_upgrade_required")
 }
 
 func verifyInstallBinary(path, digest string, exactSize int64) error {

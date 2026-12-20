@@ -25,7 +25,13 @@ If macOS reports that the app is damaged, contains malware, or will damage your 
 
 1. Open **Profiles → Add Profile** and paste your subscription URL. For node links, Clash YAML, or sing-box JSON, choose **Paste Text**.
 2. Select a node in **Proxies**. Click **Test All** to compare latency across the group.
-3. On the **Dashboard**, choose how apps connect, then click **Connect**. The first time you use System Proxy or TUN, macOS may ask you to authorize installation of the system service. This is separate from the developer verification prompt.
+3. On the **Dashboard**, choose how apps connect, then click **Connect**. Local port mode needs no administrator approval.
+
+### Network permissions
+
+The first time you use System Proxy or TUN, approve the request from a Mac administrator account. You can review or revoke access under **Tools → Settings → Network permissions**. The grant stays on this Mac across connections and mode changes. An update to the core or helper may require a new approval.
+
+**Authorized** means System Proxy and TUN are available. The helper starts on demand and exits after restoring your settings on disconnect. To migrate from the old background service, disconnect Barium and choose **Reauthorize**. This also removes the old startup job.
 
 ## Choose which apps use Barium
 

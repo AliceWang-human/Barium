@@ -3,7 +3,7 @@ import { join, resolve } from 'node:path'
 import { app, BrowserWindow, clipboard, dialog, Menu, nativeImage, screen, Tray, type Rectangle } from 'electron'
 import type { CoreClient } from './core-client'
 import type { UserSessionSysProxy } from './sysproxy'
-import { canSelectMacProfile, desktopNetwork, type OutboundMode, type StateSnapshot, type SystemProxyCheck } from '../shared/types'
+import { canSelectMacProfile, desktopNetwork, macGrantNeeded, macNetworkAuthorized, type OutboundMode, type StateSnapshot, type SystemProxyCheck } from '../shared/types'
 import { buildTrayState, type TrayMenuState, type TrayUpdateNotice } from '../shared/tray-state'
 import * as lab from '../shared/mac-lab.json'
 
@@ -51,6 +51,7 @@ function sameMacSession(s: TraySnapshot, next: TraySnapshot | null) {
 function sameMacStartOptions(s: TraySnapshot, next: TraySnapshot | null) {
   return next && s.settings.systemProxyEnabled === next.settings.systemProxyEnabled &&
     s.settings.tunEnabled === next.settings.tunEnabled &&
+    macNetworkAuthorized(s.privilege) === macNetworkAuthorized(next.privilege) &&
     s.settings.selectedProfileId === next.settings.selectedProfileId
 }
 
@@ -700,8 +701,7 @@ export class TrayController {
     if (!(key === 'tunEnabled' ? caps.tun : caps.systemProxy)) return false
     if (!['RUNNING', 'STOPPED'].includes(s.status.state)) return false
     if (s.settings[key]) return true
-    return !s.status.proxyRecoveryPending && s.privilege?.serviceRunning === true &&
-      s.privilege.message !== 'mac_network_recovery_pending' && (key !== 'tunEnabled' || s.privilege.tunReady === true)
+    return !s.status.proxyRecoveryPending && macNetworkAuthorized(s.privilege)
   }
 
   private async changeMacMode(s: TraySnapshot, key: 'systemProxyEnabled' | 'tunEnabled'): Promise<void> {
@@ -825,6 +825,14 @@ export class TrayController {
         const operation = { kind: command }
         if (isMacOS) {
           if (!this.tray || (!stop && isSnapshotStale(snap))) return
+          const grant = !stop && macGrantNeeded(macEdition, snap.settings, snap.status, snap.privilege)
+          if (grant) {
+            // Show the same in-app consent dialog as the dashboard. Only
+            // the explicit Grant button may ask macOS for approval.
+            this.showMain()
+            this.getWindow()?.webContents.send('hacbox:coreEvent', { method: 'event/macGrantRequested', params: grant })
+            return
+          }
           this.macToggle = operation
           this.rebuildNativeMenu()
         }
@@ -994,6 +1002,7 @@ export class TrayController {
     const recovery = warning === 'recovery'
     const busy = transition || !!this.macToggle || !!snap?.status.macStopDeferred
     const armed = isMacOS && snap?.status.state === 'STOPPED' && !warning
+    const needsGrant = isMacOS && !macNetworkAuthorized(snap?.privilege)
     const powerAction = this.macPowerAction(snap)
     const cancellingStart = isMacOS && (snap?.status.state === 'STARTING' || this.macToggle?.kind === 'start')
     const listener = this.labListener
@@ -1024,10 +1033,10 @@ export class TrayController {
           : text('关闭系统代理', '關閉系統代理', 'Turn off System Proxy')
         : recovery
           ? text('系统代理（待恢复）', '系統代理（待復原）', 'System Proxy (Recovery pending)')
+          : needsGrant && (armed || !snap?.settings.systemProxyEnabled)
+            ? text('系统代理（未授权）', '系統代理（未授權）', 'System Proxy (Not authorized)')
           : armed && snap?.settings.systemProxyEnabled
             ? text('系统代理（连接时启用）', '系統代理（連線時啟用）', 'System Proxy (On next connection)')
-          : isMacOS && !snap?.privilege?.serviceRunning && !snap?.settings.systemProxyEnabled
-            ? text('系统代理（需安装或检查系统权限服务）', '系統代理（需安裝或檢查系統權限服務）', 'System Proxy (Check system permission service)')
             : text('系统代理', '系統代理', 'System Proxy'),
       type: warning && snap?.settings.systemProxyEnabled ? 'normal' : 'checkbox',
       enabled: !isMacOS || Boolean(snap && !busy && this.canToggleMacMode(snap, 'systemProxyEnabled')),
@@ -1041,10 +1050,10 @@ export class TrayController {
       }
     })
     if (caps.tun) systemItems.push({
-      label: armed && snap?.settings.tunEnabled
-        ? text('TUN 模式（连接时启用）', 'TUN 模式（連線時啟用）', 'TUN Mode (On next connection)')
-        : isMacOS && !snap?.privilege?.tunReady && !snap?.settings.tunEnabled
+      label: needsGrant && (armed || !snap?.settings.tunEnabled)
         ? text('TUN 模式（未授权）', 'TUN 模式（未授權）', 'TUN Mode (Not authorized)')
+        : armed && snap?.settings.tunEnabled
+        ? text('TUN 模式（连接时启用）', 'TUN 模式（連線時啟用）', 'TUN Mode (On next connection)')
         : text('TUN 模式', 'TUN 模式', 'TUN Mode'),
       type: 'checkbox',
       enabled: !isMacOS || Boolean(snap && !busy && this.canToggleMacMode(snap, 'tunEnabled')),

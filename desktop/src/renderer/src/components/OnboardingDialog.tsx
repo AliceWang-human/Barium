@@ -537,9 +537,9 @@ const MacOnboarding: React.FC = () => {
     : t('选择节点并连接。需要单独配置的应用可使用上方的 HTTP 或 SOCKS5 地址。',
       '選擇節點並連線。需要單獨設定的應用程式可使用上方的 HTTP 或 SOCKS5 位址。',
       'Choose a node and connect. For apps with their own proxy settings, use the HTTP or SOCKS5 address above.'),
-    note: modes && t(`如需${modes}，请先在设置中安装系统权限服务，再回到首页选择模式。`,
-      `如需${modes}，請先在設定中安裝系統權限服務，再回到首頁選擇模式。`,
-      `To use ${modes}, install the system permission service in Settings, then select a mode on the dashboard.`)
+    note: modes && t(`首次使用${modes}需要管理员授权。网络辅助程序会在断开并恢复网络设置后退出。仅使用本地端口无需授权。`,
+      `首次使用${modes}需要管理員授權。網路輔助程式會在中斷連線並復原網路設定後結束。只用本機連接埠無須授權。`,
+      `An administrator must approve the first use of ${modes}. The helper exits after restoring network settings on disconnect. The local port works without approval.`)
   } : basic
   const finish = () => {
     localStorage.setItem(ONBOARDING_STORAGE_KEY, '1')

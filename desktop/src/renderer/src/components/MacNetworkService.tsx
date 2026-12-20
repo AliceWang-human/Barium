@@ -1,9 +1,9 @@
 import React, { useState } from 'react'
-import { desktopNetwork } from '@shared/types'
+import { desktopNetwork, macNetworkAuthorized } from '@shared/types'
 import { PrismConfirmDialog, PrismDialog, PrismPillButton, PrismSettingRow } from '@/prism/PrismKit'
 import { useAppStore } from '@/store/useAppStore'
 import { macEdition } from '@/utils/identity'
-import { canInstallMacService, canRevokeMacService, macModeReady, macNetworkError, macServiceRecovering, macText } from '@/utils/macAccess'
+import { canInstallMacService, canRevokeMacService, macNetworkError, macServiceRecovering, macText } from '@/utils/macAccess'
 
 export const MacNetworkService: React.FC<{ dialog?: boolean }> = ({ dialog = false }) => {
   const language = useAppStore(s => s.settings?.language)
@@ -22,12 +22,12 @@ export const MacNetworkService: React.FC<{ dialog?: boolean }> = ({ dialog = fal
   if (macEdition !== 'release' || (!caps.systemProxy && !caps.tun)) return null
   if (dialog && ((target !== 'tun' && target !== 'systemProxy') || !caps[target])) return null
 
-  const title = t('系统权限服务', '系統權限服務', 'System permission service')
+  const title = t('系统网络权限', '系統網路權限', 'Network permissions')
   const known = privilege?.platform === 'darwin'
   const recovering = macServiceRecovering(privilege) || Boolean(core?.proxyRecoveryPending)
-  const ready = macModeReady(privilege, caps.tun ? 'tun' : 'systemProxy')
+  const ready = macNetworkAuthorized(privilege)
   const updating = privilege?.message === 'mac_network_update_required'
-  const canInstall = !recovering && canInstallMacService(privilege)
+  const canInstall = canInstallMacService(core, privilege, networkAction)
   const canRevoke = canRevokeMacService(core, privilege, networkAction)
   const busy = Boolean(action)
   const status = recovering ? t('待恢复', '待復原', 'Recovery pending')
@@ -35,8 +35,7 @@ export const MacNetworkService: React.FC<{ dialog?: boolean }> = ({ dialog = fal
     : !known ? t('状态未知', '狀態未知', 'Unknown')
     : !privilege.serviceInstalled ? t('未授权', '未授權', 'Not authorized')
     : updating ? t('需要更新', '需要更新', 'Update required')
-    : !privilege.serviceRunning ? t('未运行', '未執行', 'Not running')
-    : t('TUN 未就绪', 'TUN 未就緒', 'TUN unavailable')
+    : t('需重新授权', '需重新授權', 'Reauthorization required')
   const revoke = t('撤销权限', '撤銷權限', 'Revoke access')
   const check = (
     <PrismPillButton size="sm" variant="ghost" disabled={busy} onClick={() => void manage('check')}>
@@ -46,7 +45,6 @@ export const MacNetworkService: React.FC<{ dialog?: boolean }> = ({ dialog = fal
   const grant = canInstall && (
     <PrismPillButton size="sm" variant="primary" disabled={busy} onClick={() => void manage('install')}>
       {action === 'install' ? t('正在授权…', '正在授權…', 'Authorizing…')
-        : updating ? t('更新服务', '更新服務', 'Update service')
         : privilege?.serviceInstalled ? t('重新授权', '重新授權', 'Reauthorize')
         : t('授予权限', '授予權限', 'Grant access')}
     </PrismPillButton>
@@ -55,23 +53,22 @@ export const MacNetworkService: React.FC<{ dialog?: boolean }> = ({ dialog = fal
     color: recovering ? 'var(--hb-amber)' : ready ? 'var(--hb-green)' : 'var(--hb-text-muted)'
   }}>{status}</span>
   const feedback = issue || (recovering ? macNetworkError('mac_network_recovery_pending', language)
-    : updating ? t('请先断开 Barium，再授权更新系统权限服务。', '請先中斷 Barium，再授權更新系統權限服務。',
-      'Disconnect Barium before authorizing the service update.') : '')
+    : updating ? macNetworkError('mac_network_update_required', language) : '')
   const message = feedback && <p role={issue ? 'alert' : 'status'} className="text-[13px] leading-relaxed"
     style={{ color: issue ? 'var(--hb-red)' : 'var(--hb-text-muted)' }}>{feedback}</p>
 
-  // A connection prompt may request a grant, but never offer to remove a working service.
+  // A connection prompt may request a grant, but never offer to remove one.
   if (dialog) {
     const modes = [caps.systemProxy && t('系统代理', '系統代理', 'System Proxy'), caps.tun && 'TUN']
-      .filter(Boolean).join(t('和', '和', ' and '))
+      .filter(Boolean).join(t('或', '或', ' or '))
     return (
       <PrismDialog open title={title} onClose={close} closeLabel={t('关闭', '關閉', 'Close')} widthClass="max-w-md">
         <div className="space-y-3" aria-busy={busy}>
           {badge}
-          {canInstall && <p className="text-[13px] leading-relaxed">
-            {t(`使用${modes}需要安装系统权限服务。请在 macOS 提示时授权。仅使用本地端口无需授权。`,
-              `使用${modes}需要安裝系統權限服務。請在 macOS 提示時授權。只用本機連接埠無須授權。`,
-              `Install the service for ${modes}. Approve when macOS asks for administrator access. The local port works without it.`)}
+          {canInstall && !updating && <p className="text-[13px] leading-relaxed">
+            {t(`首次使用${modes}时，需要管理员授权网络辅助程序。它仅在接管网络时启动，断开并恢复网络设置后退出。仅使用本地端口无需授权。`,
+              `首次使用${modes}時，需要管理員授權網路輔助程式。它只在接管網路時啟動，中斷連線並復原網路設定後結束。只用本機連接埠無須授權。`,
+              `Approve the macOS administrator prompt the first time you use ${modes}. The helper starts on demand and exits after restoring network settings on disconnect. The local port works without approval.`)}
           </p>}
           {message}
           <div className="flex items-center justify-end gap-2">{check}{grant}</div>
@@ -84,7 +81,9 @@ export const MacNetworkService: React.FC<{ dialog?: boolean }> = ({ dialog = fal
   const showConfirm = confirm && canRevoke && !busy && confirm.instance === core?.serverInstanceId && confirm.epoch === epoch
   return (
     <section aria-label={title} aria-busy={busy}>
-      <PrismSettingRow glyph="Key" title={title} trailing={
+      <PrismSettingRow glyph="Key" title={title} subtitle={!ready ? undefined : privilege?.serviceRunning
+        ? t('网络辅助程序运行中', '網路輔助程式執行中', 'Network helper running')
+        : t('辅助程序按需启动', '輔助程式按需啟動', 'Helper starts on demand')} trailing={
         <div className="flex items-center gap-3">
           {badge}
           {ready && !recovering ? (
@@ -101,8 +100,8 @@ export const MacNetworkService: React.FC<{ dialog?: boolean }> = ({ dialog = fal
       {showConfirm && <PrismConfirmDialog open destructive title={t('撤销 Barium 的系统权限？', '撤銷 Barium 的系統權限？', 'Revoke Barium’s system access?')}
         confirmText={revoke} cancelText={t('取消', '取消', 'Cancel')} onClose={() => setConfirm(null)}
         onConfirm={() => { setConfirm(null); void manage('revoke') }}>
-        {t('macOS 将请求管理员授权，移除 Barium 的辅助服务并关闭系统代理和 TUN 开关。节点、分应用名单和本地端口设置会保留。',
-          'macOS 將要求管理員授權，移除 Barium 的輔助服務並關閉系統代理和 TUN 開關。節點、分應用名單和本機連接埠設定會保留。',
+        {t('macOS 将请求管理员授权，移除 Barium 的网络辅助程序并关闭系统代理和 TUN 开关。节点、分应用名单和本地端口设置会保留。',
+          'macOS 將要求管理員授權，移除 Barium 的網路輔助程式並關閉系統代理和 TUN 開關。節點、分應用名單和本機連接埠設定會保留。',
           'macOS will ask for approval to remove the Barium helper and turn off System Proxy and TUN in Barium. Your nodes, app lists and local port settings will be kept.')}
       </PrismConfirmDialog>}
     </section>

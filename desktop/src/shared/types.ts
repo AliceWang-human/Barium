@@ -880,6 +880,21 @@ export interface PrivilegeStatus {
   message?: string
 }
 
+// The Mac core verifies one helper for both System Proxy and TUN. An old
+// installation may still be present. Only tunReady confirms the grant.
+// serviceRunning tracks the live lease and is normally false while idle.
+export function macNetworkAuthorized(privilege?: PrivilegeStatus | null): boolean {
+  return privilege?.platform === 'darwin' && privilege.serviceInstalled === true &&
+    privilege.tunReady === true && !privilege.message
+}
+
+export function macGrantNeeded(edition: string | undefined, settings: AppSettings | null,
+  status: CoreStatus | null, privilege: PrivilegeStatus | null): 'systemProxy' | 'tun' | null {
+  if (edition !== 'release' || macNetworkAuthorized(privilege)) return null
+  const mode = settings?.tunEnabled ? 'tun' : settings?.systemProxyEnabled ? 'systemProxy' : null
+  return mode && desktopNetwork(edition, status?.macNetwork)[mode] ? mode : null
+}
+
 export interface StateSnapshot {
   syncEncryptionPasswordSet?: boolean
   webdavPasswordSet?: boolean

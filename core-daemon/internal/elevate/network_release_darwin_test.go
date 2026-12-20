@@ -13,85 +13,22 @@ import (
 	"testing"
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/macnet"
+	"github.com/hacrubin/hacbox/core-daemon/internal/model"
 )
 
-// All paths and authorization calls are observed by fakes. This process must
-// never contact the installed job, including after a successful installation.
-func TestMacPhase11Install(t *testing.T) {
-	const (
-		setup      = "/Applications/Barium.app/Contents/Resources/bin/boreal-network-setup"
-		core       = "/Applications/Barium.app/Contents/Resources/bin/boreal-core"
-		helper     = "/Applications/Barium.app/Contents/Resources/bin/boreal-network"
-		coreSHA    = "afdd13f3e8a1dfa805d8a98f8df4a158f33e8b2490437ee61b04612db0c42a41"
-		coreCDHash = "483d66f36efec989771093b914afbf18f9d1d3a3"
-	)
-	digest := strings.Repeat("b", 64)
-	for _, tc := range []struct {
-		name, failPath       string
-		result               error
-		wantFiles, wantCalls int
-	}{
-		{"original core", "", nil, 2, 1},
-		{"changed core", core, installFailure, 1, 0},
-		{"changed helper", helper, installFailure, 2, 0},
-		{"busy", "", macnet.ErrBusy, 2, 1},
-		{"cancelled", "", installFailure, 2, 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			files, calls := 0, 0
-			verify := func(path, sha string, size int64) error {
-				files++
-				if !(files == 1 && path == core && sha == coreSHA && size == 66989504 ||
-					files == 2 && path == helper && sha == digest && size == 0) {
-					t.Fatalf("unexpected verification %d: %q %s %d", files, path, sha, size)
-				}
-				if path == tc.failPath {
-					return installFailure
-				}
-				return nil
-			}
-			authorize := func(ctx context.Context, command string) error {
-				calls++
-				want, err := installCommand(501, coreCDHash, digest)
-				_, bounded := ctx.Deadline()
-				if files != 2 || !bounded || err != nil || command != want || !strings.HasSuffix(command, "install 501 "+coreCDHash) {
-					t.Fatal("unexpected authorization request")
-				}
-				return tc.result
-			}
-			err := installPhase11(setup, 501, 501, digest, verify, authorize)
-			if err != tc.result || calls != tc.wantCalls || files != tc.wantFiles {
-				t.Fatalf("result %v, verified %d files, requested authorization %d times", err, files, calls)
-			}
-		})
+func TestMacLegacyHelperOnlyUpgradeRefused(t *testing.T) {
+	if err := RequestPhase11HelperInstall(); err == nil || err.Error() != "mac_network_full_upgrade_required" {
+		t.Fatal("legacy core cannot use the socket-pair helper")
 	}
 }
 
-func TestMacPhase11RefuseBeforeInstall(t *testing.T) {
-	verify := func(string, string, int64) error { t.Fatal("unexpected file access"); return nil }
-	auth := func(context.Context, string) error { t.Fatal("unexpected authorization"); return nil }
-	digest := strings.Repeat("a", 64)
-	for _, tc := range []struct {
-		path      string
-		uid, euid int
-		digest    string
-	}{
-		{"", 501, 501, digest}, {macnet.Core, 501, 501, digest}, {"/tmp/boreal-network-setup", 501, 501, digest},
-		{phase11Setup, 0, 0, digest}, {phase11Setup, 501, 0, digest}, {phase11Setup, 501, 502, digest},
-		{phase11Setup, 501, 501, ""}, {phase11Setup, 501, 501, digest[:63] + ";"},
-	} {
-		if err := installPhase11(tc.path, tc.uid, tc.euid, tc.digest, verify, auth); err == nil {
-			t.Fatal("unsafe setup process accepted")
-		}
-	}
-	installMu.Lock()
-	defer installMu.Unlock()
-	if err := installPhase11(phase11Setup, 501, 501, digest, verify, auth); err != macnet.ErrBusy {
-		t.Fatalf("competing install returned %v", err)
+func TestMacGrantAccount(t *testing.T) {
+	if !canExecuteHelper(80, nil) || !canExecuteHelper(20, []int{20, 80}) || canExecuteHelper(20, []int{20, 81}) {
+		t.Fatal("grant would not match executable group")
 	}
 }
 
-func TestMacPhase11VerifyInstallBinary(t *testing.T) {
+func TestMacVerifyInstallBinary(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "fixture")
 	data := []byte("offline fixture")
@@ -228,5 +165,25 @@ func TestMacServiceRevokeBoundary(t *testing.T) {
 				t.Fatalf("got %v with %d prompts", err, calls)
 			}
 		})
+	}
+}
+
+func TestMacGrantReadinessIndependentOfWorker(t *testing.T) {
+	for _, tt := range []struct {
+		installed, running bool
+		err                error
+		granted, ready     bool
+		message            string
+	}{
+		{false, false, macnet.ErrUnavailable, false, false, "mac_network_service_required"},
+		{true, false, macnet.ErrUnavailable, false, false, "mac_network_update_required"},
+		{true, false, nil, true, true, ""},
+		{true, true, nil, true, true, ""},
+		{true, true, macnet.ErrPending, true, false, "mac_network_recovery_pending"},
+	} {
+		s := grantStatus(model.PrivilegeStatus{}, tt.installed, tt.running, tt.err)
+		if s.ServiceInstalled != tt.installed || s.ServiceRunning != tt.running || s.MacSetuidGranted != tt.granted || s.TunReady != tt.ready || s.Message != tt.message {
+			t.Fatalf("%+v: %+v", tt, s)
+		}
 	}
 }

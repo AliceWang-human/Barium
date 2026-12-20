@@ -23,7 +23,7 @@ func IsRunningAsService() bool {
 var errMacAuthorization = errors.New("mac_network_service_required")
 
 // An elevated process or a privileged file on disk is never sufficient.
-// Only an authenticated response from the installed service grants readiness.
+// Verify the grant for this signed build independently of a live lease.
 func Status(coreExecPath string) model.PrivilegeStatus {
 	exe, err := os.Executable()
 	if err != nil {

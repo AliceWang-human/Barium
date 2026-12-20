@@ -323,8 +323,10 @@ export const DashboardPage: React.FC = () => {
   const needsAuth = isMacDesktop ? Boolean(tunRequest && !tunRequest.ready) : Boolean(privilege && !privilege.tunReady)
   const proxyNeedsService = Boolean(proxyRequest && !proxyRequest.ready)
   const armedLabel = isMacDesktop ? t('连接时启用', '連線時啟用', 'On next connection') : strings.winBridgeStandbyTag
-  const serviceBadge = privilege?.platform === 'darwin' && !privilege.serviceInstalled
-    ? t('安装服务', '安裝服務', 'Install service') : t('检查服务', '檢查服務', 'Check service')
+  const serviceBadge = privilege?.message === 'mac_network_update_required'
+    ? t('需更新授权', '需更新授權', 'Reauthorize')
+    : privilege?.platform === 'darwin' && !privilege.serviceInstalled
+      ? t('需授权', '需授權', 'Not authorized') : t('检查权限', '檢查權限', 'Check permissions')
   const tunNotice = isMacDesktop && !tunActive
     ? needsAuth ? serviceBadge
       : tunEnabled ? (isRunning ? strings.proxyFailedTag : armedLabel) : undefined

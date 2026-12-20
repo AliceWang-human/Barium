@@ -2,7 +2,7 @@
 
 [返回首页](../README.md) · [English](README.en.md) · [安装指南](../docs/guide.md)
 
-首版构建环境为 Apple 芯片 Mac、Xcode Command Line Tools、Node.js 26、npm 和 Go 1.26.10。请使用普通用户。所有命令从仓库根目录开始执行。
+首版构建环境为 Apple 芯片 Mac、Xcode Command Line Tools、Node.js 26、npm 和 Go 1.26.12。请使用普通用户。所有命令从仓库根目录开始执行。
 
 ## 准备依赖
 
@@ -37,7 +37,7 @@ node scripts/check-public-package.mjs dist/release/mac-arm64/Barium.app
 node ../scripts/third_party.mjs --check
 ```
 
-正式版输出到 desktop/dist/release。正式版需要系统代理或 TUN 时才会使用网络辅助服务。构建本身不会安装服务、修改系统代理或启动客户端。构建脚本会校验辅助服务摘要，打包时须保留 LICENSE、NOTICE、COPYRIGHT.md 和第三方许可。
+正式版输出到 desktop/dist/release。正式版仅在使用系统代理或 TUN 时按需运行网络辅助程序。授权时在系统目录安装经校验的辅助程序（root:admin，04750），内核和界面继续以普通用户身份运行。程序通过继承的匿名套接字验证父进程，按连接管理权限，不注册常驻任务。构建本身不会安装服务、修改系统代理或启动客户端。构建脚本会校验辅助服务摘要，打包时须保留 LICENSE、NOTICE、COPYRIGHT.md 和第三方许可。
 
 ### 后续版本
 

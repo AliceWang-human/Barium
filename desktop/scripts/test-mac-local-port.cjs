@@ -158,7 +158,8 @@ test('only compatible release editions expose supported controls in all layouts'
       settings: { mixedPort: 18456, language: 'EN', themeMode: 'LIGHT', outboundMode: 'RULE' },
       status: { state: 'STOPPED', macNetwork: core && { edition: core, systemProxy: proxy, tun } },
       stats: { downlinkTotal: 0, uplinkTotal: 0, memoryBytes: 0, downlinkRate: 0, uplinkRate: 0, activeConnections: 0 },
-      privilege: { platform: 'darwin' }, egressIp: null, lastDirectCountryCode: '', profiles: [], groups: [],
+      privilege: { platform: 'darwin', serviceInstalled: false, serviceRunning: false, tunReady: false },
+      egressIp: null, lastDirectCountryCode: '', profiles: [], groups: [],
       trafficHistory: [], policyGroups: [], runtimeGroups: [], testingProfileIds: {}
     }
     const load = renderer(state, { hacbox: { isMacLab: edition === 'lab', macEdition: edition }, innerWidth: 1100, localStorage: { getItem: () => style } })
@@ -168,7 +169,7 @@ test('only compatible release editions expose supported controls in all layouts'
       const html = renderToStaticMarkup(React.createElement(DashboardPage))
       assert.equal(html.includes(strings.systemProxy), allowed && proxy, style + ' ' + edition)
       assert.equal(html.includes(strings.tunMode), allowed && tun, style + ' ' + edition)
-      assert.equal(html.includes('Install service'), allowed && (proxy || tun), style + ' ' + edition)
+      assert.equal(html.includes('Not authorized'), allowed && (proxy || tun), style + ' ' + edition)
       assert.equal(html.includes(strings.winBridgeShort), false)
     }
     const { SettingsPage } = load('@/pages/SettingsPage')
@@ -479,6 +480,7 @@ test('Mac release switches proxy and TUN atomically in one click with a ready se
 test('Mac release saves a preference when stopped and rejects events from stale switches', async () => {
   const f = releaseDashboard()
   f.state.status.state = 'STOPPED'
+  f.state.privilege.serviceRunning = false
   f.render()
   f.tile('tun').onChange(true)
   f.render()
@@ -504,13 +506,13 @@ test('Mac release saves a preference when stopped and rejects events from stale 
   }
 })
 
-test('missing Mac service opens installation from either switch or label without changing the connection', () => {
+test('missing Mac grant opens authorization from either switch or label without changing the connection', () => {
   for (const [id, mode] of [['sys_proxy', 'systemProxy'], ['tun', 'tun']]) {
     const f = releaseDashboard()
     f.state.privilege.serviceInstalled = false
     f.state.privilege.serviceRunning = false
     f.render()
-    assert.equal(f.tile(id).badge, 'Install service')
+    assert.equal(f.tile(id).badge, 'Not authorized')
     f.tile(id).onChange(true)
     f.tile(id).onLabelClick()
     assert.deepEqual(f.prompts, [mode, mode])
@@ -606,7 +608,7 @@ test('Mac release never infers TUN activity from the requested mode and can disa
   f.render()
   assert.equal(f.tile('tun').active, false)
   assert.equal(f.tile('tun').switchChecked, true)
-  assert.equal(f.tile('tun').badge, 'Check service')
+  assert.equal(f.tile('tun').badge, 'Check permissions')
   f.tile('tun').onChange(false)
   await flush()
   assert.deepEqual(f.writes, [[{ tunEnabled: false }, true]])
@@ -717,7 +719,7 @@ test('Mac release includes safe settings and localized errors, without Windows s
     const f = releaseDashboard(language)
     const { macNetworkError } = f.load('@/utils/macAccess')
     for (const code of ['mac_start_cancelled', 'mac_tun_authorization_required', 'mac_network_mode_conflict', 'mac_proxy_recovery_pending', 'mac_proxy_restore_failed', 'mac_proxy_listener_required', 'mac_proxy_conflict',
-      'mac_network_service_required', 'mac_network_install_failed', 'mac_network_install_location', 'mac_network_busy',
+      'mac_network_service_required', 'mac_network_update_required', 'mac_network_install_failed', 'mac_network_install_location', 'mac_network_busy',
       'mac_tun_start_failed', 'mac_network_disconnected', 'mac_network_recovery_pending', 'mac_proxy_apply_failed',
       'existing proxy, automatic configuration or authentication', 'cannot lock macOS network preferences', 'mac_tun_disabled', 'mac_tun_config']) {
       const message = macNetworkError('Error: ' + code + ': fixture', language)
@@ -732,7 +734,7 @@ test('Mac release includes safe settings and localized errors, without Windows s
     const strings = load('@/i18n/strings').resolveStrings(language)
     assert.ok(html.includes(strings.tunStackLabel))
     assert.ok(html.includes(strings.tunMtuLabel))
-    assert.match(html, /System permission service|系统权限服务|系統權限服務/)
+    assert.match(html, /Network permissions|系统网络权限|系統網路權限/)
     assert.match(html, /Revoke access|撤销权限|撤銷權限/)
     assert.doesNotMatch(html, /Check again|重新检查|重新檢查|Grant access|授予权限|授予權限/)
     f.state.privilege.serviceInstalled = false

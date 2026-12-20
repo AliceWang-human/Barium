@@ -284,7 +284,7 @@ export default function App(): React.ReactElement {
         <StartupUpdateDialog
           open={showStartupUpdatePrompt}
           language={settings?.language || 'ZH_CN'}
-          currentVersion={updateState?.currentVersion || meta?.appVersion || (isMacDesktop ? '1.0.1' : '0.2.8')}
+          currentVersion={updateState?.currentVersion || meta?.appVersion || (isMacDesktop ? '1.0.2' : '0.2.8')}
           latestVersion={latestUpdateVersion}
           releaseNotes={updateState?.release?.releaseNotes || ''}
           actionLabel={isMacDesktop ? macText(settings?.language)('查看更新', '查看更新', 'View Update') : undefined}

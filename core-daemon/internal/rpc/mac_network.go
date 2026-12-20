@@ -233,7 +233,7 @@ func (s *Server) authorizeMacMode(next model.AppSettings) error {
 	}
 	if next.SystemProxyEnabled && s.sysProxy == nil {
 		status := elevate.Status(s.execPath)
-		if !status.ServiceRunning || !status.TunReady {
+		if !status.TunReady {
 			return errors.New(status.Message)
 		}
 	}

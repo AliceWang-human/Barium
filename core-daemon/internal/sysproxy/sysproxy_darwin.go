@@ -257,7 +257,7 @@ func checkRecordFile(f *os.File) error {
 		return err
 	}
 	st := info.Sys().(*syscall.Stat_t)
-	if !info.Mode().IsRegular() || st.Nlink != 1 || st.Uid != uint32(os.Getuid()) || info.Mode().Perm()&0022 != 0 {
+	if !info.Mode().IsRegular() || st.Nlink != 1 || st.Uid != uint32(os.Geteuid()) || info.Mode().Perm()&0022 != 0 {
 		return errors.New("unsafe Mac proxy ownership file")
 	}
 	return nil
