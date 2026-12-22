@@ -16,6 +16,8 @@ import (
 
 const dohFallbackType = "hacbox-doh-fallback"
 
+var errAllDoHFailed = errors.New("all DNS fallback resolvers failed")
+
 type dohFallbackOptions struct {
 	Servers []string `json:"servers"`
 }
@@ -58,6 +60,23 @@ func (t *dohFallback) Start(stage adapter.StartStage, _ *adapter.Scope) error {
 	return nil
 }
 
+// emptyAAnswer reports a NOERROR reply to an A query carrying no A/CNAME
+// answer. Filtering campus resolvers return exactly this for blocked
+// names; accepting it immediately would make the fallback never trigger.
+// AAAA/HTTPS empties are normal (IPv4-only hosts) and are not held.
+func emptyAAnswer(query, reply *mDNS.Msg) bool {
+	if reply == nil || len(query.Question) == 0 || query.Question[0].Qtype != mDNS.TypeA {
+		return false
+	}
+	for _, rr := range reply.Answer {
+		switch rr.(type) {
+		case *mDNS.A, *mDNS.CNAME:
+			return false
+		}
+	}
+	return true
+}
+
 // The transport manager owns and resets the underlying HTTPS sessions.
 func (t *dohFallback) Reset() {}
 
@@ -66,6 +85,12 @@ func (t *dohFallback) ExchangeAsync(ctx context.Context, message *mDNS.Msg, call
 }
 
 func (t *dohFallback) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
+	return t.exchange(ctx, message, 0)
+}
+
+// A nonzero limit bounds each individual encrypted attempt during node
+// bootstrap. The caller may fall back only when every member has finished.
+func (t *dohFallback) exchange(ctx context.Context, message *mDNS.Msg, limit time.Duration) (*mDNS.Msg, error) {
 	// Give the primary a head start, but leave time for backups inside URLTest's
 	// deadline. Only skip the delay if no other request is still in flight.
 	ctx, cancel := context.WithCancel(ctx)
@@ -86,6 +111,9 @@ func (t *dohFallback) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Ms
 	for finished < len(t.members) {
 		select {
 		case <-ctx.Done():
+			if negative != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return negative, nil
+			}
 			return nil, ctx.Err()
 		case <-timer.C:
 			if err := ctx.Err(); err != nil {
@@ -95,7 +123,13 @@ func (t *dohFallback) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Ms
 			started++
 			query := message.Copy()
 			go func() {
-				reply, err := server.Exchange(ctx, query)
+				memberCtx := ctx
+				if limit > 0 {
+					var stop context.CancelFunc
+					memberCtx, stop = context.WithTimeout(ctx, limit)
+					defer stop()
+				}
+				reply, err := server.Exchange(memberCtx, query)
 				results <- result{reply, err}
 			}()
 			if started < len(t.members) {
@@ -106,7 +140,12 @@ func (t *dohFallback) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Ms
 			if r.err == nil && r.reply != nil && !r.reply.Truncated {
 				switch r.reply.Rcode {
 				case mDNS.RcodeSuccess:
-					// NOERROR without AAAA records is normal for IPv4-only nodes.
+					if emptyAAnswer(message, r.reply) {
+						if negative == nil {
+							negative = r.reply
+						}
+						break
+					}
 					return r.reply, nil
 				case mDNS.RcodeNameError:
 					negative = r.reply
@@ -120,5 +159,5 @@ func (t *dohFallback) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Ms
 	if negative != nil {
 		return negative, nil
 	}
-	return nil, errors.New("all subscription DoH resolvers failed")
+	return nil, errAllDoHFailed
 }

@@ -2701,6 +2701,17 @@ func NormalizeOpenVPNPeerFingerprints(raw []string) []string {
 	return out
 }
 
+// maxMuxField bounds imported mux numbers. Anything larger is a corrupt or
+// hostile subscription value, not a real connection budget.
+const maxMuxField = 1024
+
+func clampMuxField(v int) int {
+	if v > maxMuxField {
+		return maxMuxField
+	}
+	return v
+}
+
 func putMultiplexIfEnabled(ob map[string]any, c ProxyConfig) {
 	if !c.MuxEnabled {
 		return
@@ -2715,14 +2726,30 @@ func putMultiplexIfEnabled(ob map[string]any, c ProxyConfig) {
 		"enabled":  true,
 		"protocol": proto,
 	}
-	if c.MuxMaxConnections > 0 {
-		muxObj["max_connections"] = c.MuxMaxConnections
-	}
-	if c.MuxMinStreams > 0 {
-		muxObj["min_streams"] = c.MuxMinStreams
-	}
-	if c.MuxMaxStreams > 0 {
-		muxObj["max_streams"] = c.MuxMaxStreams
+	// sing-box documents max_connections and min_streams as conflicting
+	// with max_streams. Imported Clash smux / sing-box nodes can carry all
+	// three (mihomo gives them coexisting meanings), so emitting them
+	// verbatim produces a config outside the documented contract.
+	// sing-mux in sing-box 1.14.6 does not reject the combination; its
+	// selectSession simply ignores max_streams whenever max_connections
+	// is set, and ignores min_streams when only max_streams is set.
+	// Normalise to the documented form while preserving exactly that
+	// effective behaviour: drop the field sing-mux would have ignored.
+	maxConnections := clampMuxField(c.MuxMaxConnections)
+	minStreams := clampMuxField(c.MuxMinStreams)
+	maxStreams := clampMuxField(c.MuxMaxStreams)
+	switch {
+	case maxConnections > 0:
+		muxObj["max_connections"] = maxConnections
+		if minStreams > 0 {
+			muxObj["min_streams"] = minStreams
+		}
+		// max_streams dropped: conflicting, and ignored by sing-mux here.
+	case maxStreams > 0:
+		muxObj["max_streams"] = maxStreams
+		// min_streams dropped: conflicting, and ignored by sing-mux here.
+	case minStreams > 0:
+		muxObj["min_streams"] = minStreams
 	}
 	if c.MuxPadding {
 		muxObj["padding"] = true

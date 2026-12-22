@@ -60,11 +60,7 @@ func (s *service) handle(c *net.UnixConn) {
 		return
 	}
 	if first.Op == "ping" {
-		health, supported := s.proxy.(interface{ Healthy() bool })
-		if s.pending.Load() || (supported && !health.Healthy()) {
-			err = macnet.ErrPending
-		}
-		macnet.Reply(c, err, -1)
+		macnet.Reply(c, s.proxyHealth(), -1)
 		return
 	}
 	// Only acknowledge a finished session after releasing both locks. The
@@ -128,6 +124,25 @@ func (s *service) closeProxy() bool {
 	return false
 }
 
+func (s *service) proxyHealth() error {
+	if health, ok := s.proxy.(interface{ Healthy() bool }); s.pending.Load() || (ok && !health.Healthy()) {
+		return macnet.ErrPending
+	}
+	return nil
+}
+
+func (s *service) enableProxy(r macnet.Request) error {
+	if s.pending.Load() {
+		return macnet.ErrPending
+	}
+	if err := s.proxy.Enable(r.Port, r.Bypass); errors.Is(err, sysproxy.ErrProxyChanged) {
+		return macnet.ErrConflict
+	} else if err != nil {
+		return macnet.ErrProxy
+	}
+	return nil
+}
+
 func (s *service) proxySession(c *net.UnixConn, r macnet.Request) bool {
 	// Treat EOF, malformed frames and failed sends as owner loss. A failed
 	// normal stop keeps the live connection available for an explicit retry.
@@ -135,19 +150,9 @@ func (s *service) proxySession(c *net.UnixConn, r macnet.Request) bool {
 		var result error
 		switch r.Op {
 		case "proxy":
-			if s.pending.Load() {
-				result = macnet.ErrPending
-			} else if err := s.proxy.Enable(r.Port, r.Bypass); errors.Is(err, sysproxy.ErrProxyChanged) {
-				result = macnet.ErrConflict
-			} else if err != nil {
-				result = macnet.ErrProxy
-			} else {
-				s.pending.Store(false)
-			}
+			result = s.enableProxy(r)
 		case "ping":
-			if health, ok := s.proxy.(interface{ Healthy() bool }); s.pending.Load() || (ok && !health.Healthy()) {
-				result = macnet.ErrPending
-			}
+			result = s.proxyHealth()
 		case "close":
 			if s.closeProxy() {
 				return true
@@ -191,8 +196,11 @@ func (s *service) tunSession(c *net.UnixConn, config macnet.TunConfig) (result e
 	if err != nil {
 		return macnet.ErrTun, true
 	}
-	closeDevice := sync.OnceValue(dev.Close)
-	defer closeDevice()
+	defer func() {
+		if dev.Close() != nil && result == nil {
+			result = macnet.ErrTun
+		}
+	}()
 	if macnet.Reply(c, nil, dev.FD()) != nil {
 		return nil, false
 	}
@@ -210,15 +218,51 @@ func (s *service) tunSession(c *net.UnixConn, config macnet.TunConfig) (result e
 		if macnet.Reply(c, nil, -1) != nil {
 			return nil, false
 		}
-		r, err = macnet.Receive(c, true)
+		return s.activeTunnel(c)
 	}
 	if err == nil && r.Op == "close" {
-		if closeDevice() != nil {
-			return macnet.ErrTun, true
-		}
 		return nil, true
 	}
 	return nil, false
+}
+
+// The already authenticated TUN session retains both locks. Even a failed
+// apply may have committed preferences. Always detach before closing TUN,
+// including on EOF, malformed input and a lost acknowledgement.
+func (s *service) activeTunnel(c *net.UnixConn) (result error, reply bool) {
+	ownsProxy := false
+	defer func() {
+		if ownsProxy && !s.closeProxy() {
+			result = macnet.ErrPending
+		}
+	}()
+	for {
+		r, err := macnet.Receive(c, true)
+		if err != nil {
+			return nil, false
+		}
+		switch r.Op {
+		case "tun-proxy":
+			ownsProxy = true
+			err = s.enableProxy(r)
+		case "unproxy":
+			if ownsProxy && !s.closeProxy() {
+				// Keep both leases available while the core retries restoration.
+				err = macnet.ErrPending
+			} else {
+				ownsProxy = false
+			}
+		case "ping":
+			err = s.proxyHealth()
+		case "close":
+			return nil, true
+		default:
+			return nil, false
+		}
+		if macnet.Reply(c, err, -1) != nil {
+			return nil, false
+		}
+	}
 }
 
 // Only a signed parent holding the other end of fd 3 may request a lease.

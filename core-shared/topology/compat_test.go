@@ -77,3 +77,65 @@ func TestShadowsocksUOTPrecedesMux(t *testing.T) {
 		}
 	}
 }
+
+// M5: imported mux fields must be normalised to the sing-box documented
+// form (max_connections/min_streams conflict with max_streams), preserving
+// sing-mux 1.14.6 effective behaviour, and clamped to a sane bound.
+func TestMultiplexConflictNormalisation(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  ProxyConfig
+		want map[string]any
+	}{
+		{
+			"all three keeps max_connections+min_streams",
+			ProxyConfig{MuxEnabled: true, MuxMaxConnections: 4, MuxMinStreams: 4, MuxMaxStreams: 16},
+			map[string]any{"enabled": true, "protocol": "h2mux", "max_connections": 4, "min_streams": 4},
+		},
+		{
+			"max_streams+min_streams keeps max_streams",
+			ProxyConfig{MuxEnabled: true, MuxMinStreams: 4, MuxMaxStreams: 16},
+			map[string]any{"enabled": true, "protocol": "h2mux", "max_streams": 16},
+		},
+		{
+			"max_connections+max_streams keeps max_connections",
+			ProxyConfig{MuxEnabled: true, MuxMaxConnections: 4, MuxMaxStreams: 16},
+			map[string]any{"enabled": true, "protocol": "h2mux", "max_connections": 4},
+		},
+		{
+			"min_streams alone preserved",
+			ProxyConfig{MuxEnabled: true, MuxMinStreams: 4},
+			map[string]any{"enabled": true, "protocol": "h2mux", "min_streams": 4},
+		},
+		{
+			"oversized values clamped",
+			ProxyConfig{MuxEnabled: true, MuxMaxConnections: 100000, MuxMinStreams: 99999},
+			map[string]any{"enabled": true, "protocol": "h2mux", "max_connections": 1024, "min_streams": 1024},
+		},
+		{
+			"negative values dropped",
+			ProxyConfig{MuxEnabled: true, MuxMaxConnections: -1, MuxMinStreams: -2, MuxMaxStreams: -3},
+			map[string]any{"enabled": true, "protocol": "h2mux"},
+		},
+		{
+			"protocol and padding preserved",
+			ProxyConfig{MuxEnabled: true, MuxProtocol: "smux", MuxPadding: true, MuxMaxStreams: 8},
+			map[string]any{"enabled": true, "protocol": "smux", "max_streams": 8, "padding": true},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ob := map[string]any{}
+			putMultiplexIfEnabled(ob, tc.cfg)
+			got, _ := ob["multiplex"].(map[string]any)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("multiplex=%v want %v", got, tc.want)
+			}
+		})
+	}
+	ob := map[string]any{}
+	putMultiplexIfEnabled(ob, ProxyConfig{MuxEnabled: false, MuxMaxStreams: 8})
+	if ob["multiplex"] != nil {
+		t.Fatalf("disabled mux emitted: %v", ob["multiplex"])
+	}
+}

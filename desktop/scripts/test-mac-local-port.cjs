@@ -88,6 +88,8 @@ for (const mac of [true, false]) {
     assert.equal(layouts.size, 4)
     const settings = renderToStaticMarkup(React.createElement(SettingsPage))
     assert(settings.includes(strings.mixedPortLabel))
+    assert.equal(settings.includes('Low overhead mode'), mac)
+    assert.equal(settings.includes('119.29.29.29'), mac)
     if (mac) {
       assert.match(settings, /Red button requests disconnect and quit/)
       state.settings.closeToTray = true
@@ -406,7 +408,7 @@ test('leaving the editor during a pending check prevents a late save', async () 
 
 // Exercise real release handlers using in-memory state. No Electron or host network required.
 function releaseDashboard(language = 'EN') {
-  const slots = [], controls = [], writes = [], prompts = [], messages = []
+  const slots = [], controls = [], writes = [], prompts = [], messages = [], commands = []
   let index = 0
   const state = {
     settings: { language, mixedPort: 17891, themeMode: 'LIGHT', outboundMode: 'RULE', systemProxyEnabled: false, tunEnabled: false },
@@ -418,7 +420,7 @@ function releaseDashboard(language = 'EN') {
     egressIp: null, lastDirectCountryCode: '', profiles: [], groups: [], trafficHistory: [],
     policyGroups: [], runtimeGroups: [], testingProfileIds: {},
     updateSettings: async (patch, reload) => { writes.push([{ ...patch }, reload]); return { ok: true } },
-    toggleCore: () => assert.fail('a mode change must not start or stop the Mac core'),
+    toggleCore: async rendered => { commands.push(rendered) },
     toast: message => messages.push(message), openTunPrompt: target => prompts.push(target),
     dismissMacRecovery: key => { state.dismissedMacRecovery = key }
   }
@@ -452,47 +454,76 @@ function releaseDashboard(language = 'EN') {
   }
   render()
   return {
-    state, writes, prompts, messages, render, controls, load,
+    state, writes, prompts, messages, commands, render, controls, load,
     tile: id => controls.find(c => c.id === id && c.type.name === 'IntakeSwitchTile'),
     dialog: () => controls.find(c => c.type === 'PrismDialog' && c.open),
     dismiss: () => controls.find(c => c.type === 'button' && c['aria-label'] === 'Dismiss proxy recovery warning')
   }
 }
 
-test('Mac release switches proxy and TUN atomically in one click with a ready service', async () => {
-  for (const [id, other] of [['sys_proxy', 'tunEnabled'], ['tun', 'systemProxyEnabled']]) {
+test('Mac release adds or removes TUN in one reload and keeps System Proxy active', async () => {
+  for (const [id, proxy, tun, enable] of [
+    ['sys_proxy', false, true, true], ['tun', true, false, true], ['tun', true, true, false]
+  ]) {
     const f = releaseDashboard()
-    f.state.settings[other] = true
+    Object.assign(f.state.settings, { systemProxyEnabled: proxy, tunEnabled: tun })
+    Object.assign(f.state.status, { systemProxyActive: proxy, tunActive: tun })
     f.render()
     const tile = f.tile(id)
     assert.equal(tile.onLabelClick, undefined)
-    tile.onChange(true)
-    tile.onChange(true)
+    tile.onChange(enable)
+    tile.onChange(enable)
     f.render()
     assert.equal(f.tile(id).disabled, true)
     assert.equal(f.dialog(), undefined)
     await flush()
     assert.deepEqual(f.prompts, [])
-    assert.deepEqual(f.writes, [[{ systemProxyEnabled: id === 'sys_proxy', tunEnabled: id === 'tun' }, true]])
+    assert.deepEqual(f.commands, [])
+    assert.deepEqual(f.writes, [[{ systemProxyEnabled: true, tunEnabled: enable }, true]])
   }
 })
 
-test('Mac release saves a preference when stopped and rejects events from stale switches', async () => {
-  const f = releaseDashboard()
-  f.state.status.state = 'STOPPED'
-  f.state.privilege.serviceRunning = false
-  f.render()
-  f.tile('tun').onChange(true)
-  f.render()
-  assert.equal(f.dialog(), undefined)
-  await flush()
-  assert.deepEqual(f.writes, [[{ systemProxyEnabled: false, tunEnabled: true }, false]])
+test('Mac release switches issue one guarded start when stopped, and proxy off stops either session', async () => {
+  for (const [id, mode] of [['sys_proxy', 'systemProxy'], ['tun', 'tun']]) {
+    const f = releaseDashboard()
+    f.state.status.state = 'STOPPED'
+    Object.assign(f.state.settings, { systemProxyEnabled: true, tunEnabled: true })
+    f.state.privilege.serviceRunning = false
+    f.render()
+    assert.equal(f.tile(id).switchChecked, false)
+    f.tile(id).onChange(false)
+    assert.deepEqual(f.commands, [])
+    f.tile(id).onChange(true)
+    f.tile(id).onChange(true)
+    f.render()
+    assert.equal(f.tile(id).disabled, true)
+    assert.equal(f.dialog(), undefined)
+    await flush()
+    assert.deepEqual(f.commands.map(c => c.macMode), [mode])
+    assert.equal(f.commands[0].status, f.state.status)
+    assert.deepEqual(f.writes, [])
+    Object.assign(f.state.status, { state: 'RUNNING', systemProxyActive: true, tunActive: mode === 'tun' })
+    f.render()
+    assert.equal(f.tile('sys_proxy').switchChecked, true)
+    assert.equal(f.tile('tun').switchChecked, mode === 'tun')
+    f.tile('sys_proxy').onChange(false)
+    f.tile('sys_proxy').onChange(false)
+    await flush()
+    assert.deepEqual(f.commands.map(c => c.macMode), [mode, undefined])
+    assert.equal(f.commands[1].status, f.state.status)
+    assert.deepEqual(f.writes, [])
+  }
+})
+
+test('Mac release rejects events from stale switches, including changes in actual network state', async () => {
   for (const change of [
     s => { s.connectionEpoch++ }, s => { s.coreDisconnected = true },
     s => { s.status.state = 'STOPPED' }, s => { s.status.connectedSinceMs++ },
     s => { s.status.serverInstanceId = 'two' }, s => { s.settings.mixedPort++ },
     s => { s.settings.selectedProfileId = 2 }, s => { s.settings.tunStack = 'mixed' }, s => { s.settings.tunMtu = 1400 },
     s => { s.settings.systemProxyEnabled = true }, s => { s.privilege.tunReady = false },
+    s => { s.status.systemProxyActive = true }, s => { s.status.tunActive = true },
+    s => { s.status.systemProxyWaiting = true }, s => { s.status.macNetwork.systemProxy = false },
     s => { s.status.proxyRecoveryPending = true }, s => { s.status.macNetwork.edition = 'lab' }
   ]) {
     const s = releaseDashboard()
@@ -502,7 +533,28 @@ test('Mac release saves a preference when stopped and rejects events from stale 
     await flush()
     assert.match(s.messages.at(-1), /connection changed/)
     assert.deepEqual(s.prompts, [])
+    assert.deepEqual(s.commands, [])
     assert.equal(s.writes.length, 0)
+  }
+})
+
+test('pending startup, mode change and cleanup reject both switches without duplicate starts or grants', () => {
+  for (const [state, macNetworkAction, coreCleanupPending] of [
+    ['STOPPED', 'start', false], ['STARTING', null, false], ['RUNNING', 'mode', false],
+    ['RUNNING', 'stop', false], ['STOPPING', null, false], ['STOPPED', null, true]
+  ]) {
+    const f = releaseDashboard()
+    Object.assign(f.state.status, { state, coreCleanupPending })
+    f.state.macNetworkAction = macNetworkAction
+    f.render()
+    for (const id of ['sys_proxy', 'tun']) {
+      assert.equal(f.tile(id).disabled, true)
+      f.tile(id).onChange(true)
+      f.tile(id).onChange(false)
+    }
+    assert.deepEqual(f.commands, [])
+    assert.deepEqual(f.writes, [])
+    assert.deepEqual(f.prompts, [])
   }
 })
 
@@ -516,11 +568,12 @@ test('missing Mac grant opens authorization from either switch or label without 
     f.tile(id).onChange(true)
     f.tile(id).onLabelClick()
     assert.deepEqual(f.prompts, [mode, mode])
+    assert.deepEqual(f.commands, [])
     assert.equal(f.writes.length, 0)
   }
 })
 
-test('Mac release pending recovery blocks both modes but lets users turn off an existing selection', async () => {
+test('Mac release pending recovery blocks both modes and retries stop instead of editing settings', async () => {
   const f = releaseDashboard()
   f.state.status.proxyRecoveryPending = true
   assert.match(f.render(), /recovery record was kept/)
@@ -539,7 +592,8 @@ test('Mac release pending recovery blocks both modes but lets users turn off an 
   assert.doesNotMatch(html, /restart the app|mock|connection was kept open|Connected/)
   assert.equal(f.tile('sys_proxy').active, false)
   assert.equal(f.tile('sys_proxy').badge, 'Recovery pending')
-  assert.equal(f.tile('sys_proxy').disabled, false)
+  assert.equal(f.tile('sys_proxy').disabled, true)
+  assert.equal(f.tile('sys_proxy').action.disabled, false)
   assert.equal(f.tile('sys_proxy').switchChecked, false)
   f.dismiss().onClick()
   assert.doesNotMatch(f.render(), /System proxy settings have not been restored/)
@@ -553,7 +607,10 @@ test('Mac release pending recovery blocks both modes but lets users turn off an 
   f.tile('sys_proxy').action.onClick()
   f.tile('sys_proxy').action.onClick()
   await flush()
-  assert.deepEqual(f.writes, [[{ systemProxyEnabled: false }, false]])
+  assert.deepEqual(f.writes, [])
+  assert.equal(f.commands.length, 1)
+  assert.equal(f.commands[0].status, f.state.status)
+  assert.equal(f.commands[0].macMode, undefined)
   f.state.status.proxyRecoveryPending = false
   f.state.settings.systemProxyEnabled = false
   assert.doesNotMatch(f.render(), /System proxy settings have not been restored|Recovery pending/)
@@ -578,7 +635,7 @@ test('a deferred full disconnect retries Stop on the proxy card and never edits 
   assert.equal(f.state.settings.systemProxyEnabled, true)
 })
 
-test('stopped Mac previews the selected intake independently of the outbound mode in every layout', () => {
+test('stopped Mac shows two off switches and the proxy default regardless of saved modes in every layout', () => {
   const { state } = releaseDashboard()
   state.status.state = 'STOPPED'
   let style
@@ -587,11 +644,14 @@ test('stopped Mac previews the selected intake independently of the outbound mod
   const Dashboard = load('@/pages/DashboardPage').DashboardPage
   for (style of ['CLASSIC', 'LANDMARK', 'FOCUS', 'COMPACT']) {
     for (const outboundMode of ['DIRECT', 'GLOBAL', 'RULE']) {
-      for (const intake of ['System Proxy', 'TUN', 'Local port only']) {
-        Object.assign(state.settings, { outboundMode, systemProxyEnabled: intake === 'System Proxy', tunEnabled: intake === 'TUN' })
+      for (const [systemProxyEnabled, tunEnabled] of [[true, false], [false, true], [true, true], [false, false]]) {
+        Object.assign(state.settings, { outboundMode, systemProxyEnabled, tunEnabled })
+        Object.assign(state.status, { systemProxyActive: true, tunActive: true })
         const html = renderToStaticMarkup(React.createElement(Dashboard))
-        assert.ok(html.includes('Next connection · ' + intake), style + ' ' + outboundMode + ' ' + intake)
-        assert.doesNotMatch(html, /System Proxy active|TUN active|Detection failed/)
+        assert.match(html, /Connect starts System Proxy/, style + ' ' + outboundMode)
+        assert.match(html, /aria-label="System Proxy" aria-checked="false"/)
+        assert.match(html, /aria-label="TUN Mode" aria-checked="false"/)
+        assert.doesNotMatch(html, /Next connection|On next connection|System Proxy active|TUN active|Detection failed/)
       }
     }
   }
@@ -636,11 +696,21 @@ test('Mac release never infers TUN activity from the requested mode and can disa
   f.state.settings.tunEnabled = true
   f.render()
   assert.equal(f.tile('tun').active, false)
-  assert.equal(f.tile('tun').switchChecked, true)
+  assert.equal(f.tile('tun').switchChecked, false)
   assert.equal(f.tile('tun').badge, 'Check permissions')
   f.tile('tun').onChange(false)
   await flush()
-  assert.deepEqual(f.writes, [[{ tunEnabled: false }, true]])
+  assert.deepEqual(f.writes, [])
+  assert.deepEqual(f.commands, [])
+  f.state.status.tunActive = true
+  f.render()
+  assert.equal(f.tile('tun').switchChecked, true)
+  f.tile('tun').onChange(false)
+  await flush()
+  assert.deepEqual(f.writes, [])
+  assert.equal(f.commands.length, 1)
+  assert.equal(f.commands[0].macMode, undefined)
+  f.state.status.tunActive = false
   f.state.privilege.tunReady = true
   f.render()
   assert.equal(f.tile('tun').badge, 'Inactive')
@@ -667,7 +737,7 @@ test('all four Mac dashboard layouts support cancellation and distinguish saved 
     state.status.state = 'STOPPED'
     state.status.systemProxyActive = false
     state.macNetworkAction = null
-    assert.match(render(), /On next connection/, style)
+    assert.match(render(), /Connect starts System Proxy/, style)
     state.macNetworkAction = 'start'
     assert.match(render(), /Cancel connection/, style)
     state.status.state = 'STARTING'
@@ -681,6 +751,12 @@ test('all four Mac dashboard layouts support cancellation and distinguish saved 
     state.status.state = 'RUNNING'
     state.status.systemProxyActive = true
     assert.match(render(), /System Proxy active/, style)
+    state.status.tunActive = true
+    const dual = render()
+    assert.match(dual, /System Proxy \+ TUN/, style)
+    assert.match(dual, /aria-label="System Proxy" aria-checked="true"/)
+    assert.match(dual, /aria-label="TUN Mode" aria-checked="true"/)
+    state.status.tunActive = false
   }
 })
 
@@ -702,7 +778,7 @@ test('all four layouts distinguish local operation from proxy recovery and keep 
     state.status.state = 'RUNNING'
     const html = render()
     assert.match(html, /Local core still running · 127\.0\.0\.1:19002/)
-    assert.match(html, /Retry turning off/)
+    assert.doesNotMatch(html, /Retry turning off/)
     assert.ok((html.match(/Retry stop/g) || []).length >= 2, style)
     assert.doesNotMatch(html, /Connected|:17891|sensitive detail|aria-label="System Proxy" aria-checked="true"/)
     state.status.state = 'STOPPED'
@@ -772,6 +848,39 @@ test('Mac release includes safe settings and localized errors, without Windows s
     assert.match(missing, /Grant access|授予权限|授予權限/)
     for (const label of [strings.strictRouteLabel, strings.privInstallWin, strings.privUninstallWin, strings.autoCheckUpdateLabel]) {
       assert.equal(html.includes(label), false, label)
+    }
+  }
+})
+
+test('local network options label DNS exposure and app attribution, default off and request scoped reloads', () => {
+  for (const [language, low, dns, warning] of [
+    ['EN', 'Low overhead mode', 'Campus network compatibility', /unencrypted UDP/],
+    ['ZH_CN', '低开销模式', '校园网兼容模式', /明文 UDP/],
+    ['ZH_TW', '低負擔模式', '校園網路相容模式', /明文 UDP/]
+  ]) {
+    const { state, writes, controls, load } = releaseDashboard(language)
+    const { SettingsPage } = load('@/pages/SettingsPage')
+    function render() {
+      controls.length = 0
+      SettingsPage({})
+      const hints = controls.filter(c => c.type === 'p').map(c => c.children).join(' ')
+      assert.match(hints, /119\.29\.29\.29/)
+      assert.match(hints, warning)
+      assert.match(hints, /TUN/)
+      assert.match(hints, /IPv6.*TCP.*443/)
+      return [low, dns].map(title => controls.find(c => c.title === title))
+    }
+    for (const row of render()) {
+      assert.equal(row.checked, false)
+      assert.equal(row.disabled, false)
+      row.onChange(true)
+    }
+    assert.deepEqual(writes, [[{ lowOverheadMode: true }, true], [{ campusBootstrapEnabled: true }, true]])
+    state.settings.lowOverheadMode = state.settings.campusBootstrapEnabled = true
+    state.macNetworkAction = 'stop'
+    for (const row of render()) {
+      assert.equal(row.checked, true)
+      assert.equal(row.disabled, true)
     }
   }
 })

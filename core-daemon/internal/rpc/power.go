@@ -445,7 +445,8 @@ func (s *Server) exhaustRecoveryLocked(attempts int, message string) {
 }
 
 func (s *Server) isRecoveryTargetLocked() bool {
-	return !s.macStopDeferred && s.macStops.Load() == 0 && (s.state == model.StateRunning || s.wantRunningAfterRecovery)
+	return s.coreCleanup == nil && !s.macStopDeferred && s.macStops.Load() == 0 &&
+		(s.state == model.StateRunning || s.wantRunningAfterRecovery)
 }
 
 func (s *Server) isRecoveryEpochStillValid(expectedGen, expectedPowerEpoch uint64) bool {
@@ -1065,9 +1066,9 @@ func (s *Server) executeControlledRecoveryWithBudget(
 			return
 		}
 
-		// Exhaust budget immediately once total actual start attempts hit the hard cap, even if
-		// previous rounds were interrupted by route flaps before attempt 2.
-		if attemptsUsed >= recoveryMaxTotalAttempts {
+		// Never schedule an automatic restart over a detached listener.
+		// Otherwise stop retrying at the hard cap, even after a route flap.
+		if s.coreCleanup != nil || attemptsUsed >= recoveryMaxTotalAttempts {
 			s.exhaustRecoveryLocked(attemptsUsed, lastErr.Error())
 			status := s.commitStatusLocked()
 			s.opMu.Unlock()

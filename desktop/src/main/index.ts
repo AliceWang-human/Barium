@@ -935,7 +935,11 @@ app.whenReady().then(async () => {
       (snap.profiles?.length ?? 0) > 0 &&
       !core.isStaleServiceSkipped()
     ) {
-      void core.call('core/start').catch(() => {
+      // A new connection starts with System Proxy. Preserve the user's
+      // prior opt-out on legacy local-only auto-connect installations.
+      const mode = isMacOS && lab.edition === 'release' && snap.status.macNetwork?.systemProxy &&
+        (snap.settings.systemProxyEnabled || snap.settings.tunEnabled) ? { macMode: 'systemProxy' } : undefined
+      void core.call('core/start', mode).catch(() => {
         if (!isQuitting) {
           sysProxy.resetStaleRecoveryCycle?.()
           refreshCoreSnapshot(false)

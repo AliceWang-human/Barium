@@ -27,7 +27,7 @@ const missing = { platform: 'darwin', serviceInstalled: false, serviceRunning: f
 const ready = { platform: 'darwin', serviceInstalled: true, serviceRunning: false, tunReady: true }
 
 async function fixture(edition = 'release', network = { edition: 'release', systemProxy: true, tun: true }) {
-  const calls = []
+  const calls = [], starts = []
   const snapshot = {
     settings: { language: 'EN', mixedPort: 17891, tunEnabled: false, systemProxyEnabled: false },
     status: { state: 'RUNNING', serverInstanceId: 'A', connectedSinceMs: 101, macNetwork: network },
@@ -38,7 +38,12 @@ async function fixture(edition = 'release', network = { edition: 'release', syst
     getMeta: async () => ({}), updateGetState: async () => null,
     reconnectCore() { assert.fail('Mac helper installation must not reconnect the core') },
     reply: () => snapshot,
-    async rpc(method, params) { calls.push(method); assert.equal(params, undefined); return api.reply(method) }
+    async rpc(method, params) {
+      calls.push(method)
+      if (method === 'core/start' && edition === 'release') starts.push({ ...params })
+      else assert.equal(params, undefined)
+      return api.reply(method)
+    }
   }
   const mocks = {
     '@/utils/identity': { isMacDesktop: true, macEdition: edition },
@@ -52,7 +57,12 @@ async function fixture(edition = 'release', network = { edition: 'release', syst
   store.setState({ inspectEgressIp: async () => {} })
   await get().bootstrap()
   assert.deepEqual(calls.splice(0), ['state/get'])
-  return { calls, api, get, snapshot, store }
+  return { calls, starts, api, get, snapshot, store }
+}
+
+function renderedMode(get, macMode) {
+  const { status, settings, connectionEpoch, macCommandId } = get()
+  return { status, settings, connectionEpoch, macCommandId, macMode }
 }
 
 test('only explicit installation requests approval, refreshes status once and preserves a running connection', async () => {
@@ -84,24 +94,41 @@ test('only explicit installation requests approval, refreshes status once and pr
   }
 })
 
-test('local connections and already authorized connections start and stop without any installation prompt', async () => {
-  for (const mode of [null, 'systemProxy', 'tun']) {
-    const { api, get, calls, store, snapshot } = await fixture()
-    const settings = { ...snapshot.settings, systemProxyEnabled: mode === 'systemProxy', tunEnabled: mode === 'tun' }
-    const privilege = mode ? ready : missing
+test('Mac power always requests proxy after a stop, and explicit TUN uses one atomic start', async () => {
+  for (const mode of [undefined, 'systemProxy', 'tun']) {
+    const { api, get, calls, starts, store, snapshot } = await fixture()
+    const settings = { ...snapshot.settings, systemProxyEnabled: mode === 'systemProxy', tunEnabled: mode !== 'systemProxy' }
+    const privilege = ready
     const status = { ...snapshot.status, state: 'STOPPED' }
     store.setState({ settings, status, privilege })
     api.reply = method => ({
-      settings, privilege: { ...privilege, serviceRunning: Boolean(mode && method === 'core/start') }, snapshotRevision: calls.length + 1,
+      settings, privilege: { ...privilege, serviceRunning: method === 'core/start' }, snapshotRevision: calls.length + 1,
       status: { ...status, state: method === 'core/start' ? 'RUNNING' : 'STOPPED' }
     })
-    await get().toggleCore()
-    assert.equal(get().privilege.serviceRunning, Boolean(mode))
+    await get().toggleCore(renderedMode(get, mode))
+    assert.equal(get().privilege.serviceRunning, true)
     await get().toggleCore()
     assert.equal(get().privilege.serviceRunning, false)
     assert.deepEqual(calls, ['core/start', 'core/stop'])
     assert.equal(get().tunPromptOpen, false)
     assert.equal(get().status.state, 'STOPPED')
+    await get().toggleCore()
+    assert.deepEqual(calls, ['core/start', 'core/stop', 'core/start'])
+    assert.deepEqual(starts, [{ macMode: mode || 'systemProxy' }, { macMode: 'systemProxy' }])
+  }
+})
+
+test('only Lab keeps its unprivileged local start and both editions can stop old local sessions', async () => {
+  for (const edition of ['release', 'lab']) {
+    const { api, get, calls, snapshot } = await fixture(edition, { edition, tun: true, systemProxy: true })
+    api.reply = method => ({ ...snapshot, snapshotRevision: calls.length + 1,
+      status: { ...snapshot.status, state: method === 'core/start' ? 'RUNNING' : 'STOPPED' } })
+    await get().toggleCore()
+    assert.deepEqual(calls, ['core/stop'])
+    await get().toggleCore()
+    assert.deepEqual(calls, edition === 'release' ? ['core/stop'] : ['core/stop', 'core/start'])
+    assert.equal(get().tunPromptOpen, edition === 'release')
+    if (edition === 'release') assert.equal(get().tunPromptTarget, 'systemProxy')
   }
 })
 
@@ -112,7 +139,7 @@ test('an old helper cannot authorize either mode and migration does not change t
     const status = { ...snapshot.status, state: 'STOPPED' }
     const old = { ...ready, tunReady: false, message: 'mac_network_update_required' }
     store.setState({ settings, status, privilege: old })
-    await get().toggleCore()
+    await get().toggleCore(renderedMode(get, mode))
     await get().manageMacService('revoke')
     assert.equal(get().tunPromptTarget, mode)
     assert.deepEqual(calls, [])
@@ -147,7 +174,7 @@ test('grants and revocations cannot race a live helper, recovery or network tran
   }
 })
 
-test('menu authorization requests are only accepted for the current idle release mode', async () => {
+test('menu authorization is bound to the requested mode on an idle release core only', async () => {
   for (const edition of ['release', 'lab']) {
     const { get, store, api, calls, snapshot } = await fixture(edition)
     const status = { ...snapshot.status, state: 'STOPPED' }
@@ -159,22 +186,32 @@ test('menu authorization requests are only accepted for the current idle release
     request('tun')
     assert.equal(get().tunPromptOpen, false)
     store.setState({ privilege: missing })
-    request('systemProxy')
+    request('invalid')
     assert.equal(get().tunPromptOpen, false)
-    request('tun')
-    assert.equal(get().tunPromptOpen, edition === 'release')
+    for (const mode of ['systemProxy', 'tun']) {
+      request(mode)
+      assert.equal(get().tunPromptOpen, edition === 'release')
+      if (edition === 'release') assert.equal(get().tunPromptTarget, mode)
+      get().closeTunPrompt()
+      for (const flag of ['macStopDeferred', 'coreCleanupPending', 'proxyRecoveryPending']) {
+        store.setState({ status: { ...status, [flag]: true } })
+        request(mode)
+        assert.equal(get().tunPromptOpen, false)
+        store.setState({ status })
+      }
+    }
     assert.deepEqual(calls, [])
   }
 })
 
-test('a saved mode with missing service offers installation before start, but never blocks stop', async () => {
+test('a missing service offers installation for the chosen mode, but never blocks stop', async () => {
   for (const mode of ['systemProxy', 'tun']) {
     const { get, calls, store, snapshot } = await fixture()
     store.setState({
-      settings: { ...get().settings, [mode + 'Enabled']: true },
+      settings: { ...get().settings, systemProxyEnabled: mode === 'tun', tunEnabled: mode !== 'tun' },
       status: { ...snapshot.status, state: 'STOPPED' }
     })
-    await get().toggleCore()
+    await get().toggleCore(renderedMode(get, mode))
     assert.deepEqual(calls, [])
     assert.equal(get().tunPromptTarget, mode)
     get().closeTunPrompt()
@@ -243,7 +280,7 @@ test('recovery in progress blocks both mode starts and reinstallation', async ()
       privilege: { ...ready, tunReady: false, message: 'mac_network_recovery_pending' },
       status: { ...snapshot.status, state: 'STOPPED' }
     })
-    await get().toggleCore()
+    await get().toggleCore(renderedMode(get, mode))
     await get().manageMacService('install')
     assert.deepEqual(calls, [])
     assert.equal(get().tunPromptTarget, mode)

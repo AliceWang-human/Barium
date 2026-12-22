@@ -16,365 +16,6 @@ import (
 	"github.com/hacrubin/hacbox/core-shared/topology"
 )
 
-func BuildRuntimeConfig(
-	cfg model.ProxyConfig,
-	settings model.AppSettings,
-	rules []model.RoutingRule,
-	ruleSetPaths map[string]string,
-	selfExecPath string,
-) (string, error) {
-	isDirectOnly := strings.EqualFold(settings.OutboundMode, "DIRECT")
-	if !isDirectOnly && cfg.Protocol == model.ProtocolCustom && strings.TrimSpace(cfg.RawSingBoxJson) != "" {
-		return cfg.RawSingBoxJson, nil
-	}
-
-	if settings.Tailscale.Enabled {
-		if err := ValidateTailscaleConfig(settings.Tailscale); err != nil {
-			return "", err
-		}
-	}
-
-	var enabledRules []model.RoutingRule
-	if strings.EqualFold(settings.OutboundMode, "RULE") {
-		for _, r := range rules {
-			if !r.Enabled {
-				continue
-			}
-			if strings.EqualFold(strings.TrimSpace(r.Outbound), TailscaleEndpointTag) && !settings.Tailscale.Enabled {
-				continue
-			}
-			enabledRules = append(enabledRules, r)
-		}
-	}
-
-	blockQuicEnabled := false
-	for _, r := range rules {
-		if isGlobalQuicBlockRule(r) {
-			blockQuicEnabled = true
-			break
-		}
-	}
-
-	normalizedPaths := make(map[string]string, len(ruleSetPaths))
-	for k, v := range ruleSetPaths {
-		normalizedPaths[strings.ToLower(strings.TrimSpace(k))] = v
-	}
-	activeRuleSetTags := make(map[string]bool)
-	activeRuleSetOrder := make([]string, 0, len(normalizedPaths))
-	for _, r := range enabledRules {
-		for _, rawTag := range SplitTokens(r.RuleSets) {
-			tag := strings.ToLower(strings.TrimSpace(rawTag))
-			if _, ok := normalizedPaths[tag]; ok && !activeRuleSetTags[tag] {
-				activeRuleSetTags[tag] = true
-				activeRuleSetOrder = append(activeRuleSetOrder, tag)
-			}
-		}
-	}
-
-	isWireGuard := !isDirectOnly && cfg.Protocol == model.ProtocolWireGuard
-	isOpenVPN := !isDirectOnly && cfg.Protocol == model.ProtocolOpenVPN
-	isOpenConnect := !isDirectOnly && cfg.Protocol == model.ProtocolOpenConnect
-	isEndpoint := isWireGuard || isOpenVPN || isOpenConnect
-	useFakeIp := settings.EnableFakeDns && settings.TunEnabled && !isDirectOnly
-	hostIPv6 := HasHostGlobalIPv6()
-	tunIPv6 := EffectiveTunIPv6(settings.Ipv6Mode, hostIPv6)
-	directIPv6 := EffectiveDirectIPv6(settings.Ipv6Mode, hostIPv6)
-	clientInbounds := runtimeClientInbounds(settings.TunEnabled)
-
-	nodeDnsMap := map[string][]string{}
-	if !isDirectOnly && strings.TrimSpace(cfg.ServerDns) != "" && !isIpLiteral(cfg.Server) {
-		nodeDnsMap["dns-node"] = topology.NodeDNSResolvers(cfg.ServerDns, cfg.ServerDnsFallbacks)
-	}
-	serverStrat := domainStrategyValue(settings.ServerDomainStrategy)
-
-	root := map[string]any{
-		"log": map[string]any{
-			"level":     "info",
-			"timestamp": false,
-		},
-	}
-
-	if useFakeIp || settings.TunEnabled {
-		cacheFile := map[string]any{
-			"enabled":   true,
-			"store_dns": true,
-		}
-		if useFakeIp {
-			cacheFile["store_fakeip"] = true
-			cacheFile["store_rdrc"] = true
-		}
-		root["experimental"] = map[string]any{
-			"cache_file": cacheFile,
-		}
-	}
-
-	root["dns"] = buildDnsObjectWithOptions(
-		settings,
-		enabledRules,
-		!isDirectOnly,
-		false,
-		activeRuleSetTags,
-		nodeDnsMap,
-		useFakeIp || blockQuicEnabled,
-		settings.TunEnabled,
-		"proxy",
-		tunIPv6,
-		directIPv6,
-		clientInbounds,
-		settings.Tailscale.Enabled,
-	)
-
-	inbounds := []any{}
-	if settings.TunEnabled {
-		addrs := []string{"172.19.0.1/30"}
-		if tunIPv6 {
-			addrs = append(addrs, "fdfe:dcba:9877::1/126")
-		}
-		mtu := clampInt(settings.TunMtu, 1280, 9000)
-		stack := strings.TrimSpace(settings.TunStack)
-		if stack == "" {
-			stack = "gvisor"
-		}
-		tunObj := map[string]any{
-			"type":         "tun",
-			"tag":          "tun-in",
-			"address":      addrs,
-			"mtu":          mtu,
-			"auto_route":   true,
-			"strict_route": settings.StrictRoute,
-			"stack":        stack,
-			"udp_timeout":  "1m",
-		}
-		if runtime.GOOS == "windows" {
-			tunObj["interface_name"] = "HacBoxTUN"
-		}
-		if settings.BypassLan {
-			// Exclude private LAN CIDRs directly at OS route table layer without colliding with
-			// 172.19.0.0/30 (TUN), 198.18.0.0/15 (FakeIPv4), fc00::/18 (FakeIPv6), or fdfe::/126 (TUN v6).
-			// Keep 100.64.0.0/10 routed into TUN when Tailscale is enabled so peer CGNAT IPs work.
-			excludes := []string{
-				"10.0.0.0/8",
-			}
-			if !settings.Tailscale.Enabled {
-				excludes = append(excludes, "100.64.0.0/10")
-			}
-			excludes = append(excludes,
-				"169.254.0.0/16",
-				"172.16.0.0/15",
-				"172.18.0.0/16",
-				"172.20.0.0/14",
-				"172.24.0.0/13",
-				"192.168.0.0/16",
-				"224.0.0.0/4",
-			)
-			if tunIPv6 {
-				excludes = append(excludes, "fe80::/10", "ff00::/8")
-			}
-			tunObj["route_exclude_address"] = excludes
-		}
-		inbounds = append(inbounds, tunObj)
-	}
-
-	listenAddr := "127.0.0.1"
-	if settings.AllowLan {
-		listenAddr = "0.0.0.0"
-	}
-	inbounds = append(inbounds, map[string]any{
-		"type":        "mixed",
-		"tag":         "mixed-in",
-		"listen":      listenAddr,
-		"listen_port": clampInt(settings.MixedPort, 1024, 65535),
-	})
-	root["inbounds"] = inbounds
-
-	var endpoints []any
-	if isWireGuard {
-		endpoints = append(endpoints, buildWireGuardEndpoint(cfg, "proxy"))
-	} else if isOpenConnect {
-		endpoints = append(endpoints, topology.BuildOpenConnectEndpoint(cfg.TopologyConfig(), "proxy", ""))
-	} else if isOpenVPN {
-		endpoints = append(endpoints, buildOpenVPNEndpoint(cfg, "proxy"))
-	}
-	if settings.Tailscale.Enabled {
-		tsDetour := ""
-		if !isDirectOnly {
-			tsDetour = "proxy"
-		}
-		tsEp, err := BuildTailscaleEndpoint(settings.Tailscale, tsDetour)
-		if err != nil {
-			return "", err
-		}
-		endpoints = append(endpoints, tsEp)
-	}
-	if len(endpoints) > 0 {
-		root["endpoints"] = endpoints
-	}
-
-	outbounds := []any{}
-	if !isDirectOnly && !isEndpoint {
-		var nodeDnsTag string
-		for k := range nodeDnsMap {
-			nodeDnsTag = k
-			break
-		}
-		outbounds = append(outbounds, buildProxyOutbound(cfg, "proxy", nodeDnsTag, serverStrat))
-	}
-	directOb := map[string]any{
-		"type": "direct",
-		"tag":  "direct",
-	}
-	directStrat := domainStrategyValue(settings.DirectDnsStrategy)
-	if directStrat == "" && !directIPv6 {
-		directStrat = "ipv4_only"
-	}
-	if directStrat != "" {
-		directOb["domain_resolver"] = map[string]any{
-			"server":   "dns-direct",
-			"strategy": directStrat,
-		}
-	} else {
-		directOb["domain_resolver"] = "dns-direct"
-	}
-	outbounds = append(outbounds, directOb)
-	root["outbounds"] = outbounds
-
-	defaultResolverServer := "dns-direct"
-	if isEndpoint && len(nodeDnsMap) > 0 {
-		defaultResolverServer = "dns-node"
-	}
-	var defaultResolver any = defaultResolverServer
-	if serverStrat != "" {
-		defaultResolver = map[string]any{
-			"server":   defaultResolverServer,
-			"strategy": serverStrat,
-		}
-	}
-
-	finalOutbound := "proxy"
-	if isDirectOnly || (strings.EqualFold(settings.OutboundMode, "RULE") && strings.EqualFold(settings.ResolvedDefaultOutbound, "direct")) {
-		finalOutbound = "direct"
-	}
-	if strings.EqualFold(settings.OutboundMode, "RULE") {
-		if _, err := validateRuleSetDependencies(enabledRules, activeRuleSetTags, finalOutbound, "proxy", nil); err != nil {
-			return "", err
-		}
-	}
-
-	routeRules := []any{
-		map[string]any{
-			"port":   []int{53},
-			"action": "hijack-dns",
-		},
-	}
-	if settings.SniffEnabled || settings.EnableFakeDns {
-		routeRules = append(routeRules, map[string]any{"action": "sniff"})
-	}
-	routeRules = append(routeRules, map[string]any{
-		"protocol": "dns",
-		"action":   "hijack-dns",
-	})
-	if settings.ResolveDestination && !settings.EnableFakeDns {
-		resolveRule := map[string]any{"action": "resolve"}
-		rs := domainStrategyValue(settings.RemoteDnsStrategy)
-		if rs == "" {
-			rs = ipv6DnsStrategy(settings.Ipv6Mode)
-		}
-		if rs != "" {
-			resolveRule["strategy"] = rs
-		}
-		routeRules = append(routeRules, resolveRule)
-	}
-
-	// Only bypass core's own outbound traffic on TUN inbound to prevent routing loops;
-	// explicit connections sent by core to mixed-in (127.0.0.1) must follow proxy routing.
-	if settings.TunEnabled {
-		if selfRegex := buildSelfProcessRegex(selfExecPath); selfRegex != "" {
-			routeRules = append(routeRules, map[string]any{
-				"inbound":            []string{"tun-in"},
-				"process_path_regex": []string{selfRegex},
-				"action":             "route",
-				"outbound":           "direct",
-			})
-		}
-	}
-
-	if settings.Tailscale.Enabled {
-		routeRules = append(routeRules, buildTailscaleRouteRules(TailscaleEndpointTag)...)
-	}
-
-	// Desktop Per-App Proxy rules (process_path_regex + process_name)
-	if settings.TunEnabled && settings.PerAppEnabled && !isDirectOnly {
-		routeRules = append(routeRules, buildPerAppRouteRules(settings)...)
-	}
-
-	if strings.EqualFold(settings.OutboundMode, "GLOBAL") && blockQuicEnabled {
-		routeRules = append(routeRules, map[string]any{
-			"port":    []int{443},
-			"network": "udp",
-			"action":  "reject",
-			"no_drop": true,
-		})
-	}
-
-	if !strings.EqualFold(settings.OutboundMode, "GLOBAL") {
-		if settings.BypassLanInCore {
-			routeRules = append(routeRules, map[string]any{
-				"ip_is_private": true,
-				"action":        "route",
-				"outbound":      "direct",
-			})
-		}
-		needDirectResolve := settings.EnableDnsRouting &&
-			!strings.EqualFold(strings.TrimSpace(settings.DirectDns), "local") &&
-			!(settings.ResolveDestination && !settings.EnableFakeDns)
-		if strings.EqualFold(settings.OutboundMode, "RULE") {
-			for _, r := range enabledRules {
-				routeRules = append(routeRules, buildRouteRulesWithDirectResolve(r, activeRuleSetTags, directStrat, needDirectResolve)...)
-			}
-		} else if isDirectOnly && needDirectResolve && settings.BypassLanInCore {
-			resolveRule := map[string]any{"action": "resolve"}
-			if directStrat != "" {
-				resolveRule["strategy"] = directStrat
-			}
-			routeRules = append(routeRules, resolveRule)
-		}
-	}
-
-	routeObj := map[string]any{
-		"auto_detect_interface":   true,
-		"find_process":            true,
-		"default_domain_resolver": defaultResolver,
-		"final":                   finalOutbound,
-		"rules":                   routeRules,
-	}
-
-	if len(activeRuleSetOrder) > 0 {
-		rsArr := make([]any, 0, len(activeRuleSetOrder))
-		for _, tag := range activeRuleSetOrder {
-			rsPath := normalizedPaths[tag]
-			rsFormat := "binary"
-			if strings.HasSuffix(strings.ToLower(rsPath), ".json") {
-				rsFormat = "source"
-			}
-			rsArr = append(rsArr, map[string]any{
-				"type":   "local",
-				"tag":    tag,
-				"format": rsFormat,
-				"path":   rsPath,
-			})
-		}
-		routeObj["rule_set"] = rsArr
-	}
-
-	root["route"] = routeObj
-
-	raw, err := json.MarshalIndent(root, "", "  ")
-	if err != nil {
-		return "", err
-	}
-	return string(raw), nil
-}
-
 func buildSelfProcessRegex(selfExecPath string) string {
 	p := strings.TrimSpace(selfExecPath)
 	if p == "" {
@@ -598,6 +239,7 @@ func BuildBatchUrlTestConfig(profiles []model.ProxyProfile, settings model.AppSe
 		root["endpoints"] = endpoints
 	}
 
+	applyCampusBootstrap(root, settings, profiles)
 	raw, err := json.Marshal(root)
 	if err != nil {
 		return "", err
@@ -733,9 +375,9 @@ func buildDnsObjectWithTailscaleTags(
 
 	servers := []any{}
 	if includeRemote {
-		servers = append(servers, parseDnsServer(settings.RemoteDns, "dns-remote", proxyDetourTag, "dns-local"))
+		servers = append(servers, buildRemoteDnsServers(settings.RemoteDns, proxyDetourTag)...)
 	}
-	servers = append(servers, parseDnsServer(settings.DirectDns, "dns-direct", "", "dns-local"))
+	servers = append(servers, buildDirectDnsServers(settings.DirectDns)...)
 	if len(extraNodeDnsServers) > 0 {
 		extraTags := make([]string, 0, len(extraNodeDnsServers))
 		for tag := range extraNodeDnsServers {
@@ -1098,17 +740,57 @@ func buildDnsObjectWithTailscaleTags(
 		"servers":  servers,
 		"final":    finalServer,
 		"strategy": globalStrategy,
+		// sing-box defaults to 10s per query (constant.DNSTimeout). When the
+		// proxy node is dead, dns-remote is reached through it, so every
+		// uncached lookup stalls the full 10s and the whole machine feels
+		// frozen. 5s matches mihomo's default DNS timeout and still leaves
+		// ample room for a cold DoH handshake through a healthy node. The
+		// evaluate rules above keep their own tighter caps (500ms-2s).
+		"timeout": "5s",
 	}
 	if len(dnsRules) > 0 {
 		dnsObj["rules"] = dnsRules
 	}
-	if includeRemote {
+	// Reverse mapping only helps TUN, where connections arrive by IP and a
+	// remembered DNS answer can restore the domain for routing. In system-
+	// proxy mode the domain already arrives in CONNECT, so the mapping is
+	// pure overhead, and sing-box documents that macOS system DNS caching
+	// can make it map an IP to the wrong domain. Keep it TUN-only; TUN
+	// behaviour (including FakeIP) is unchanged.
+	if includeRemote && settings.TunEnabled {
 		dnsObj["reverse_mapping"] = true
 	}
 	if enableOptimistic {
 		dnsObj["optimistic"] = true
 	}
 	return dnsObj
+}
+
+// Keep default encrypted backups with the same provider. Do not expand
+// user-selected resolvers or let node bootstrap choices affect general DNS.
+const (
+	defaultDirectDns = "https://223.5.5.5/dns-query"
+	defaultRemoteDns = "https://1.1.1.1/dns-query"
+)
+
+func buildDirectDnsServers(raw string) []any {
+	return buildFactoryDnsServers(raw, defaultDirectDns, "https://223.6.6.6/dns-query", "dns-direct", "")
+}
+
+func buildRemoteDnsServers(raw, proxyDetourTag string) []any {
+	return buildFactoryDnsServers(raw, defaultRemoteDns, "https://1.0.0.1/dns-query", "dns-remote", proxyDetourTag)
+}
+
+func buildFactoryDnsServers(raw, primary, backup, tag, detour string) []any {
+	if strings.TrimSpace(raw) != primary {
+		return []any{parseDnsServer(raw, tag, detour, "dns-local")}
+	}
+	members := []string{tag + "-doh-0", tag + "-doh-1"}
+	return []any{
+		parseDnsServer(primary, members[0], detour, "dns-local"),
+		parseDnsServer(backup, members[1], detour, "dns-local"),
+		map[string]any{"type": "hacbox-doh-fallback", "tag": tag, "servers": members},
+	}
 }
 
 func parseDnsServer(raw, tag, detour, bootstrapResolver string) map[string]any {

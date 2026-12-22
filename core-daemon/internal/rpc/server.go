@@ -315,6 +315,7 @@ type Server struct {
 	settingsMu               sync.Mutex
 	opMu                     sync.Mutex
 	state                    model.CoreState
+	coreCleanup              <-chan struct{} // opMu: detached engine still closing
 	statusRev                uint64
 	activeProfileID          int64
 	activeProfile            string
@@ -503,8 +504,9 @@ func (s *Server) Shutdown() {
 		_ = s.stopCore()
 		if s.traffic != nil {
 			now := time.Now()
-			s.traffic.Record(now, s.engine.DrainAppTrafficDeltas())
-			s.traffic.RecordDomains(now, s.engine.DrainDomainTrafficDeltas())
+			appDeltas, domDeltas := s.engine.DrainTrafficDeltas()
+			s.traffic.Record(now, appDeltas)
+			s.traffic.RecordDomains(now, domDeltas)
 			_ = s.traffic.Flush()
 		}
 		s.closeEndpoint()
@@ -884,8 +886,7 @@ func (s *Server) settleTrafficSnapshot(now time.Time, flushProfile, flushDisk bo
 		}
 	}
 	if s.traffic != nil {
-		appDeltas := s.engine.DrainAppTrafficDeltas()
-		domDeltas := s.engine.DrainDomainTrafficDeltas()
+		appDeltas, domDeltas := s.engine.DrainTrafficDeltas()
 		s.traffic.Record(now, appDeltas)
 		s.traffic.RecordDomains(now, domDeltas)
 		if flushDisk {
@@ -938,8 +939,7 @@ func (s *Server) resetTrafficAll(resetAppHistory, resetProfileCounters bool) err
 	// Commit in-memory generations and pending buffers only after persistent writes succeed.
 	if resetAppHistory {
 		s.historyResetGen++
-		_ = s.engine.DrainAppTrafficDeltas()
-		_ = s.engine.DrainDomainTrafficDeltas()
+		_, _ = s.engine.DrainTrafficDeltas()
 	}
 	if resetProfileCounters {
 		s.profileResetGen++
@@ -1695,6 +1695,7 @@ func (s *Server) probeStatusSnapshot() map[string]any {
 		s.opMu.Unlock()
 		return map[string]any{
 			"state":              string(st.State),
+			"coreCleanupPending": st.CoreCleanupPending,
 			"systemProxyEnabled": sysProxyEnabled,
 			"systemProxyActive":  sysProxyActive,
 			"systemProxyTarget":  sysProxyTarget,
@@ -1703,13 +1704,15 @@ func (s *Server) probeStatusSnapshot() map[string]any {
 		}
 	}
 	stateStr := string(model.StateStarting)
-	waiting := false
+	waiting, cleaning := false, false
 	if st := s.lastStatus.Load(); st != nil {
 		stateStr = string(st.State)
 		waiting = st.SystemProxyWaiting
+		cleaning = st.CoreCleanupPending
 	}
 	return map[string]any{
 		"state":              stateStr,
+		"coreCleanupPending": cleaning,
 		"systemProxyWaiting": waiting,
 		"opInProgress":       true,
 	}
@@ -1876,6 +1879,7 @@ func (s *Server) currentStatusWithSettingsAndRev(settings model.AppSettings, rev
 		MacNetwork:           model.DesktopNetwork(),
 		ProxyRecoveryPending: proxyPending,
 		MacStopDeferred:      s.macStopDeferred,
+		CoreCleanupPending:   s.coreCleanup != nil,
 		State:                s.state,
 		StatusRevision:       rev,
 		ServerInstanceId:     s.instanceID,
@@ -2016,10 +2020,14 @@ func (s *Server) effectiveSysProxyBypassDomains(settings model.AppSettings) []st
 }
 
 func (s *Server) startCore() error {
-	return s.startCoreAt(s.macStopEpoch.Load())
+	return s.startCoreAt(s.macStopEpoch.Load(), nil)
 }
 
-func (s *Server) startCoreAt(epoch uint64) error {
+func (s *Server) startCoreAt(epoch uint64, params json.RawMessage) error {
+	mode, err := macStartMode(params)
+	if err != nil {
+		return err
+	}
 	if runtime.GOOS == "darwin" {
 		s.settingsMu.Lock()
 		defer s.settingsMu.Unlock()
@@ -2034,8 +2042,25 @@ func (s *Server) startCoreAt(epoch uint64) error {
 			return errMacProxyPending
 		}
 	}
+	if s.coreCleanup != nil {
+		return engine.ErrStopTimeout
+	}
 	if runtime.GOOS == "darwin" && s.state == model.StateRunning && s.engine.IsRunning() {
 		return nil
+	}
+	var rollback func() error
+	if mode != "" {
+		if s.state != model.StateStopped || s.engine.IsRunning() {
+			return errMacServiceBusy
+		}
+		rollback, err = s.prepareMacStartLocked(mode)
+		if err != nil {
+			return err
+		}
+	}
+	opts := startCoreOptions{allowControllerFallback: true}
+	if runtime.GOOS == "darwin" && s.state == model.StateStopped && !s.engine.IsRunning() {
+		opts.initialMacEpoch = &epoch
 	}
 	s.wantRunningAfterRecovery = false
 	s.recoveryOrigSince = 0
@@ -2044,7 +2069,15 @@ func (s *Server) startCoreAt(epoch uint64) error {
 	s.powerMu.Lock()
 	s.bridgeHealHistory = nil
 	s.powerMu.Unlock()
-	if err := s.startCoreLocked(); err != nil {
+	err = s.startCoreWithOptionsLocked(nil, opts)
+	if err == nil && mode != "" && !s.activeSysProxy && s.proxyRecoveryPending.Load() {
+		// Do not close a listener that macOS could still be using.
+		err = fmt.Errorf("%s%w", macRestoreFailed, errMacProxyPending)
+	}
+	if err != nil {
+		if rollback != nil {
+			return errors.Join(err, rollback())
+		}
 		return err
 	}
 	if runtime.GOOS == "darwin" {
@@ -2056,6 +2089,7 @@ func (s *Server) startCoreAt(epoch uint64) error {
 }
 
 type startCoreOptions struct {
+	initialMacEpoch          *uint64 // fresh explicit start only
 	allowControllerFallback  bool
 	preserveSystemProxy      bool
 	keepClashDegraded        bool
@@ -2098,6 +2132,9 @@ func runtimeProfiles(source *store.Store, built *config.RuntimeBuildOutput, acti
 }
 
 func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, opts startCoreOptions) error {
+	if s.coreCleanup != nil {
+		return engine.ErrStopTimeout
+	}
 	if s.macStopDeferred {
 		return errMacProxyPending
 	}
@@ -2140,11 +2177,15 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 		s.winBridge.Stop()
 	}
 	_ = s.settleTrafficSnapshot(time.Now(), true, true)
-	_ = s.engine.Stop()
+	stopErr := s.engine.Stop()
 	if !model.IsMacRelease() && !opts.preserveSystemProxy && s.manageSysProxyInCore() {
 		if err := s.disableProxy(); err != nil {
 			s.engine.LogHub().AppendSystem(3, "system proxy disable warning: "+err.Error())
 		}
+	}
+	if stopErr != nil {
+		s.publishEngineStoppedLocked(stopErr, s.engine.PendingCleanup())
+		return stopErr
 	}
 	s.tunActive = false
 
@@ -2188,6 +2229,20 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 		}
 		s.broadcastStatus(s.commitStatusLocked())
 		return fmt.Errorf("%s", s.lastError)
+	}
+
+	// Wait until permissions, node selection and the previous teardown
+	// are settled. Reloads, previews and recovery have no initialMacEpoch.
+	if epoch := opts.initialMacEpoch; epoch != nil && !isDirect && settings.CampusBootstrapEnabled &&
+		strings.EqualFold(strings.TrimSpace(settings.Ipv6Mode), "ENABLE") {
+		ctx := s.macProbeContext()
+		if *epoch == s.macStopEpoch.Load() && ctx.Err() == nil {
+			config.ProbeHostIPv6Reachability(ctx, settings)
+		}
+		if *epoch != s.macStopEpoch.Load() || ctx.Err() != nil {
+			s.publishEngineStoppedLocked(nil, nil)
+			return errMacStartCancelled
+		}
 	}
 
 	s.clearPendingAppScanCatchup()
@@ -2297,7 +2352,8 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 	} else {
 		startErr = s.engine.StartWithNetworkMode(built.ConfigJSON, effectiveController, profiles, settings.TunEnabled)
 	}
-	if startErr != nil && opts.allowControllerFallback && (effectiveController.Enabled || effectiveController.Native.Enabled) {
+	if startErr != nil && opts.allowControllerFallback && s.engine.PendingCleanup() == nil &&
+		(effectiveController.Enabled || effectiveController.Native.Enabled) {
 		firstMsg := startErr.Error()
 		hadClash := effectiveController.Enabled
 		hadNative := effectiveController.Native.Enabled
@@ -2327,20 +2383,23 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 				s.engine.LogHub().AppendSystem(3, controllerWarning)
 				startErr = nil
 				break
+			} else if s.engine.PendingCleanup() != nil {
+				startErr = retryErr
+				break
 			}
 		}
 	}
 	// A stop arriving during engine startup wins before any proxy write.
 	if s.macStops.Load() != 0 {
-		startErr = errors.Join(errMacStartCancelled, s.engine.Stop())
+		if s.engine.PendingCleanup() == nil {
+			startErr = errors.Join(errMacStartCancelled, s.engine.Stop())
+		} else {
+			startErr = errors.Join(errMacStartCancelled, startErr, engine.ErrStopTimeout)
+		}
 	}
 	if startErr != nil {
 		err := tagControllerBindError(startErr, effectiveController)
-		s.state = model.StateStopped
-		s.activeController = controller.Settings{}
-		s.activeNativeDashReady = false
-		s.lastError = err.Error()
-		s.broadcastStatus(s.commitStatusLocked())
+		s.publishEngineStoppedLocked(err, s.engine.PendingCleanup())
 		return err
 	}
 	s.engine.SetPrimaryTag(built.PrimaryTag)
@@ -2373,12 +2432,10 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 			},
 		})
 		if err != nil {
-			_ = s.engine.Stop()
-			s.state = model.StateStopped
-			s.lastError = err.Error()
+			err = errors.Join(err, s.engine.Stop())
 			s.winBridgeFailed = true
 			s.winBridgeFailureMsg = err.Error()
-			s.broadcastStatus(s.commitStatusLocked())
+			s.publishEngineStoppedLocked(err, s.engine.PendingCleanup())
 			return err
 		}
 	}
@@ -2396,8 +2453,7 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 			if model.IsMacRelease() {
 				if cleanupErr := s.disableProxy(); cleanupErr == nil {
 					err = errors.Join(err, s.engine.Stop())
-					s.state, s.lastError = model.StateStopped, err.Error()
-					s.broadcastStatus(s.commitStatusLocked())
+					s.publishEngineStoppedLocked(err, s.engine.PendingCleanup())
 					return err
 				} else {
 					// Commit/Apply may have succeeded before reporting failure.
@@ -2493,6 +2549,11 @@ func (s *Server) stopEngine() error {
 	s.powerMu.Lock()
 	s.bridgeHealHistory = nil
 	s.powerMu.Unlock()
+	if s.coreCleanup != nil {
+		// The proxy was already restored. Do not run its restoration twice
+		// or acknowledge a stop while the detached listener is closing.
+		return engine.ErrStopTimeout
+	}
 	// Revoke permission to reconnect even if a failed network recovery
 	// requires keeping the current listener reachable for another attempt.
 	if model.IsMacRelease() && s.state != model.StateStopped {
@@ -2529,7 +2590,28 @@ func (s *Server) stopEngine() error {
 	}
 	_ = s.settleTrafficSnapshot(time.Now(), true, true)
 	err := errors.Join(proxyErr, s.engine.Stop())
+	s.publishEngineStoppedLocked(err, s.engine.PendingCleanup())
+	return err
+}
+
+// Called under opMu. Detaching the engine ends its traffic session, but
+// doesn't make the daemon idle until its listener and routes finish closing.
+// All start failure, reload and stop paths must publish the same transition.
+func (s *Server) publishEngineStoppedLocked(err error, done <-chan struct{}) {
 	s.state = model.StateStopped
+	s.coreCleanup = done
+	if done != nil {
+		s.state = model.StateStopping
+		warning := engine.ErrStopTimeout.Error()
+		if s.tunActive {
+			warning += " (TUN routes/DNS may still be active)"
+		}
+		s.lastError = warning
+		s.engine.LogHub().AppendSystem(3, warning)
+		go s.awaitEngineCleanup(done, warning)
+	} else if err != nil && !errors.Is(err, engine.ErrStopTimeout) {
+		s.lastError = err.Error()
+	}
 	s.activeProfileID = -1
 	s.activeProfile = ""
 	s.tunActive = false
@@ -2539,16 +2621,40 @@ func (s *Server) stopEngine() error {
 	s.activeController = controller.Settings{}
 	s.activeNativeDashReady = false
 	s.activeWinBridge = false
-	s.activeSysProxy = false
-	s.activeSysProxyTarget = ""
+	if runtime.GOOS != "windows" || !s.wantRunningAfterRecovery {
+		s.activeSysProxy = false
+		s.activeSysProxyTarget = ""
+	}
 	s.connectedSinceMs = 0
+	s.activeWinBridgeEntries = nil
 	s.broadcastStatus(s.commitStatusLocked())
-	return err
+}
+
+func (s *Server) awaitEngineCleanup(done <-chan struct{}, warning string) {
+	select {
+	case <-s.stopCh:
+		return
+	case <-done:
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if s.coreCleanup != done {
+		return
+	}
+	s.coreCleanup = nil
+	s.state = model.StateStopped
+	if s.lastError == warning {
+		s.lastError = ""
+	}
+	s.broadcastStatus(s.commitStatusLocked())
 }
 
 func (s *Server) reloadCoreIfRunning() error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
+	if s.coreCleanup != nil {
+		return engine.ErrStopTimeout
+	}
 	if s.state != model.StateRunning {
 		return nil
 	}
@@ -2639,6 +2745,9 @@ func (s *Server) applyMutationLocked(reason string, stopIfEmpty bool, mutate fun
 			return err
 		}
 
+		if needReload && s.coreCleanup != nil {
+			return engine.ErrStopTimeout
+		}
 		if stopIfEmpty && s.state == model.StateRunning && len(staged.Profiles()) == 0 && !strings.EqualFold(staged.Settings().OutboundMode, "DIRECT") {
 			return s.commitLastRemovalLocked(commit)
 		}
@@ -2743,6 +2852,12 @@ func (s *Server) applyMutationLocked(reason string, stopIfEmpty bool, mutate fun
 func (s *Server) validateAndReloadWithRollback(reason string, rollback func() error) error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
+	if s.coreCleanup != nil {
+		if rollback != nil {
+			return errors.Join(engine.ErrStopTimeout, rollback())
+		}
+		return engine.ErrStopTimeout
+	}
 	if s.state != model.StateRunning {
 		return nil
 	}
@@ -3092,6 +3207,12 @@ func (s *Server) reloadControllers(previous, next controller.Settings) error {
 func (s *Server) reloadSettingsWithRollback(previous, next model.AppSettings) error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
+	if s.coreCleanup != nil {
+		_, err := s.store.UpdateSettings(func(st *model.AppSettings) {
+			rollbackAppSettingsFields(st, previous, next)
+		})
+		return errors.Join(engine.ErrStopTimeout, err)
+	}
 	if s.state != model.StateRunning {
 		return nil
 	}
@@ -3113,6 +3234,25 @@ func (s *Server) reloadSettingsWithRollback(previous, next model.AppSettings) er
 	if keepClashDegraded || keepNativeDegraded {
 		preservedWarning = s.lastError
 	}
+	// Preflight: build + validate the candidate BEFORE startCore tears
+	// down the live engine. A settings switch that cannot build (e.g.
+	// GLOBAL+TUN -> RULE while a default rule's rule-set was never
+	// downloaded, which only RULE mode validates) must fail with the
+	// previous core still running and proxied, not after TUN routes and
+	// the listener are already gone with a direct-traffic window while
+	// rollback restarts. Validation only: the start below rebuilds, so
+	// per-app installed-app resolution stays on its existing path.
+	if built, _, buildErr := s.buildCandidateRuntimeConfig(next, next.OverrideJson); buildErr != nil {
+		_, restoreStoreErr := s.store.UpdateSettings(func(st *model.AppSettings) {
+			rollbackAppSettingsFields(st, previous, next)
+		})
+		return errors.Join(buildErr, restoreStoreErr)
+	} else if checkErr := s.engine.CheckConfigWithNetworkMode(built.ConfigJSON, next.ExternalController, next.TunEnabled); checkErr != nil {
+		_, restoreStoreErr := s.store.UpdateSettings(func(st *model.AppSettings) {
+			rollbackAppSettingsFields(st, previous, next)
+		})
+		return errors.Join(checkErr, restoreStoreErr)
+	}
 	s.resetRecoveryCycleLocked()
 	startErr := s.startCoreWithOptionsLocked(nil, startCoreOptions{
 		allowControllerFallback: false,
@@ -3120,6 +3260,10 @@ func (s *Server) reloadSettingsWithRollback(previous, next model.AppSettings) er
 		keepNativeDegraded:      keepNativeDegraded,
 		preservedWarning:        preservedWarning,
 	})
+	if startErr == nil && model.IsMacRelease() && next.SystemProxyEnabled && !s.activeSysProxy && s.proxyRecoveryPending.Load() {
+		// Roll back the edit, but keep serving until Stop can restore macOS.
+		startErr = fmt.Errorf("%s%w", macRestoreFailed, errMacProxyPending)
+	}
 	if startErr == nil {
 		return nil
 	}
@@ -3189,6 +3333,9 @@ func (s *Server) reloadCoreIfRunningIfChanged() (bool, error) {
 }
 
 func (s *Server) reloadCoreIfRunningIfChangedLocked() (bool, error) {
+	if s.coreCleanup != nil {
+		return false, engine.ErrStopTimeout
+	}
 	if s.state != model.StateRunning {
 		return false, nil
 	}
@@ -3334,7 +3481,7 @@ func (s *Server) dispatchWithContext(probeCtx context.Context, method string, ra
 		return s.localPortRPC(method, rawParams)
 
 	case "core/start":
-		if err := s.startCore(); err != nil {
+		if err := s.startCoreAt(s.macStopEpoch.Load(), rawParams); err != nil {
 			return nil, err
 		}
 		return s.stateSnapshot(), nil
@@ -3419,6 +3566,12 @@ func (s *Server) dispatchWithContext(probeCtx context.Context, method string, ra
 		s.settingsMu.Lock()
 		defer s.settingsMu.Unlock()
 
+		s.opMu.Lock()
+		cleaning := s.coreCleanup != nil
+		s.opMu.Unlock()
+		if cleaning {
+			return nil, engine.ErrStopTimeout
+		}
 		prev := s.store.Settings()
 		// Older windows send a single-field proxy-off edit from the recovery
 		// card or tray. Finish an outstanding full Stop before saving anything.
@@ -3443,6 +3596,12 @@ func (s *Server) dispatchWithContext(probeCtx context.Context, method string, ra
 			// Server-owned sync metadata is updated exclusively by cloud sync, never by stale snapshots.
 			candidate.SyncLastAtMs = prev.SyncLastAtMs
 			candidate.SyncLastDevice = prev.SyncLastDevice
+			// Legacy and stale snapshots must never opt this Mac into plaintext
+			// node DNS or change app attribution. Require an explicit field edit.
+			if runtime.GOOS == "darwin" {
+				candidate.LowOverheadMode = prev.LowOverheadMode
+				candidate.CampusBootstrapEnabled = prev.CampusBootstrapEnabled
+			}
 		}
 		if runtime.GOOS == "darwin" {
 			if err := protectMacSyncSettings(prev, &candidate, p.Fields); err != nil {
@@ -3576,7 +3735,9 @@ func (s *Server) dispatchWithContext(probeCtx context.Context, method string, ra
 		nativeChanged := external.Native != prev.ExternalController.Native
 		overrideOrPolicyChanged := candidate.OverrideJson != prev.OverrideJson ||
 			candidate.PolicyGroupsEnabled != prev.PolicyGroupsEnabled
-		runtimeRelevantChange := ctrlChanged ||
+		localOptionsChanged := candidate.LowOverheadMode != prev.LowOverheadMode ||
+			candidate.CampusBootstrapEnabled != prev.CampusBootstrapEnabled
+		runtimeRelevantChange := ctrlChanged || localOptionsChanged ||
 			overrideOrPolicyChanged ||
 			candidate.Tailscale != prev.Tailscale ||
 			candidate.MixedPort != prev.MixedPort ||
@@ -3591,7 +3752,7 @@ func (s *Server) dispatchWithContext(probeCtx context.Context, method string, ra
 			candidate.PerAppEnabled && (candidate.PerAppBypassMode != prev.PerAppBypassMode ||
 				!slices.Equal(candidate.PerAppEntries, prev.PerAppEntries) ||
 				!slices.Equal(candidate.TunAppBundles, prev.TunAppBundles)))
-		if ctrlChanged || perAppChanged || (runtime.GOOS == "darwin" && candidate.MixedPort != prev.MixedPort) ||
+		if ctrlChanged || localOptionsChanged || perAppChanged || (runtime.GOOS == "darwin" && candidate.MixedPort != prev.MixedPort) ||
 			(model.IsMacRelease() && (candidate.OutboundMode != prev.OutboundMode || candidate.TunEnabled != prev.TunEnabled || (candidate.SystemProxyEnabled && runtimeRelevantChange))) {
 			p.ReloadIfRun = true
 		}
@@ -3701,7 +3862,9 @@ func (s *Server) dispatchWithContext(probeCtx context.Context, method string, ra
 		if !p.ReloadIfRun && prev.SystemProxyEnabled != updated.SystemProxyEnabled {
 			s.opMu.Lock()
 			running := s.engine.IsRunning()
-			if s.macStopDeferred {
+			if s.coreCleanup != nil {
+				err = engine.ErrStopTimeout
+			} else if s.macStopDeferred {
 				// A full Stop failed while this edit was being prepared. Roll
 				// back the preference and leave recovery to the Stop path.
 				err = errMacProxyPending
@@ -3713,10 +3876,12 @@ func (s *Server) dispatchWithContext(probeCtx context.Context, method string, ra
 				}
 			}
 			if err != nil {
-				if model.IsMacRelease() && !updated.SystemProxyEnabled {
-					err = fmt.Errorf("%s%w", macRestoreFailed, err)
+				if s.coreCleanup == nil {
+					if model.IsMacRelease() && !updated.SystemProxyEnabled {
+						err = fmt.Errorf("%s%w", macRestoreFailed, err)
+					}
+					s.lastError = err.Error()
 				}
-				s.lastError = err.Error()
 				_, rollbackErr := s.store.UpdateSettings(func(st *model.AppSettings) {
 					st.SystemProxyEnabled = prev.SystemProxyEnabled
 				})
@@ -6335,7 +6500,7 @@ func containsString(list []string, target string) bool {
 	return false
 }
 
-func (s *Server) stopRunningCoreOnlyLocked() {
+func (s *Server) stopRunningCoreOnlyLocked() error {
 	s.macStopDeferred = false
 	s.runtimeGen++
 	s.clearPendingAppScanCatchup()
@@ -6343,27 +6508,14 @@ func (s *Server) stopRunningCoreOnlyLocked() {
 		s.winBridge.Stop()
 	}
 	_ = s.settleTrafficSnapshot(time.Now(), true, true)
-	_ = s.engine.Stop()
+	stopErr := s.engine.Stop()
 	if !model.IsMacRelease() && s.manageSysProxyInCore() {
 		if err := s.disableProxy(); err != nil {
 			s.engine.LogHub().AppendSystem(3, "system proxy disable warning: "+err.Error())
 		}
 	}
-	s.state = model.StateStopped
-	s.tunActive = false
-	s.activeWinBridge = false
-	s.activeWinBridgeEntries = nil
-	s.activeSysProxy = false
-	s.activeSysProxyTarget = ""
-	s.activeProfileID = -1
-	s.activeProfile = ""
-	s.connectedSinceMs = 0
-	s.activeConfigJSON = ""
-	s.activeBuilt = nil
-	s.activeProfiles = controller.RuntimeProfiles{}
-	s.activeController = controller.Settings{}
-	s.activeNativeDashReady = false
-	s.broadcastStatus(s.commitStatusLocked())
+	s.publishEngineStoppedLocked(stopErr, s.engine.PendingCleanup())
+	return stopErr
 }
 
 // syncPrimarySelectorToNode uses the shared topology compiler (handling sourceGroupIds=-1,

@@ -24,7 +24,8 @@ func TestMacReleaseSwitchGuards(t *testing.T) {
 		proxy, tun, pending bool
 		want                error
 	}{
-		{true, true, false, model.ErrMacNetworkConflict},
+		{true, true, false, errMacTunPermission},
+		{true, true, true, errMacProxyPending},
 		{false, true, false, errMacTunPermission},
 		{true, false, true, errMacProxyPending},
 		{false, true, true, errMacProxyPending},
@@ -148,7 +149,7 @@ func TestMacReleaseLiveListenerAndRejectedTransitions(t *testing.T) {
 	for _, tc := range []struct{ body, code string }{
 		{`{"settings":{"tunEnabled":true,"systemProxyEnabled":false},"fields":["tunEnabled","systemProxyEnabled"],"reloadIfRunning":true}`, "mac_tun_authorization_required"},
 		{fmt.Sprintf(`{"settings":{"mixedPort":%d},"fields":["mixedPort"]}`, busy), "local_port_busy"},
-		{`{"settings":{"tunEnabled":true},"fields":["tunEnabled"]}`, "mac_network_mode_conflict"},
+		{`{"settings":{"tunEnabled":true},"fields":["tunEnabled"]}`, "mac_tun_authorization_required"},
 	} {
 		if _, err = s.dispatch("settings/update", json.RawMessage(tc.body)); err == nil || !strings.Contains(err.Error(), tc.code) {
 			t.Fatalf("expected %s, got %v", tc.code, err)

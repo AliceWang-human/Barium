@@ -22,12 +22,14 @@ import (
 // Exercise the actual service and wire format with an unnamed socketpair.
 // No listener, system lock, installed job, network interface or proxy is used.
 const (
-	openFrame  = `{"Op":"open","Tun":{"MTU":1500,"IPv6":true,"Exclude":["10.0.0.0/8"]}}`
-	startFrame = `{"Op":"start"}`
-	closeFrame = `{"Op":"close"}`
-	proxyFrame = `{"Op":"proxy","Port":17891,"Bypass":["localhost"]}`
-	pingFrame  = `{"Op":"ping"}`
-	cleanFrame = `{"Op":"clean"}`
+	openFrame     = `{"Op":"open","Tun":{"MTU":1500,"IPv6":true,"Exclude":["10.0.0.0/8"]}}`
+	startFrame    = `{"Op":"start"}`
+	closeFrame    = `{"Op":"close"}`
+	proxyFrame    = `{"Op":"proxy","Port":17891,"Bypass":["localhost"]}`
+	tunProxyFrame = `{"Op":"tun-proxy","Port":17891,"Bypass":["localhost"]}`
+	unproxyFrame  = `{"Op":"unproxy"}`
+	pingFrame     = `{"Op":"ping"}`
+	cleanFrame    = `{"Op":"clean"}`
 )
 
 const (
@@ -263,6 +265,85 @@ func TestMacServiceTunnel(t *testing.T) {
 	}
 }
 
+func TestMacServiceTunnelProxy(t *testing.T) {
+	for _, exit := range []string{"stop", "close", "eof", "invalid", "apply-failure", "handoff", "external"} {
+		t.Run(exit, func(t *testing.T) {
+			f := drivers(t)
+			want := replyOK
+			events := "lock recover open start enable disable close unlock"
+			switch exit {
+			case "apply-failure":
+				f.fail["enable"], want = 1, replyProxy
+			case "handoff":
+				f.proxy = detachedProxy{f.proxy}
+			case "external":
+				f.fail["external"], want = 1, replyConflict
+				events = "lock recover open start disable close unlock"
+			}
+			p := f.connect(t)
+			p.exchange(openFrame, replyOK).Close()
+			p.exchange(startFrame, replyOK)
+			p.exchange(tunProxyFrame, want)
+			switch exit {
+			case "eof":
+				p.disconnect()
+			case "invalid":
+				p.send(proxyFrame)
+			case "close", "apply-failure":
+				p.exchange(closeFrame, replyOK)
+			default:
+				if exit == "handoff" {
+					p.exchange(pingFrame, replyPending)
+				} else {
+					p.exchange(pingFrame, replyOK)
+				}
+				p.exchange(unproxyFrame, replyOK)
+				other := f.connect(t)
+				other.exchange(proxyFrame, replyBusy)
+				other.wait()
+				p.exchange(closeFrame, replyOK)
+			}
+			p.wait()
+			f.check(t, events)
+		})
+	}
+}
+
+func TestMacServiceTunnelProxyRetry(t *testing.T) {
+	f := drivers(t)
+	f.fail["disable"] = 3
+	p := f.connect(t)
+	p.exchange(openFrame, replyOK).Close()
+	p.exchange(startFrame, replyOK)
+	p.exchange(tunProxyFrame, replyOK)
+	p.exchange(unproxyFrame, replyPending)
+	p.exchange(pingFrame, replyPending)
+	p.exchange(tunProxyFrame, replyPending)
+	p.exchange(unproxyFrame, replyOK)
+	p.exchange(closeFrame, replyOK)
+	p.wait()
+	f.check(t, "lock recover open start enable disable disable disable disable close unlock")
+}
+
+func TestMacServiceTunnelProxyInterruptedRecovery(t *testing.T) {
+	f := drivers(t)
+	f.fail["disable"] = 3
+	p := f.connect(t)
+	p.exchange(openFrame, replyOK).Close()
+	p.exchange(startFrame, replyOK)
+	p.exchange(tunProxyFrame, replyOK)
+	p.exchange(closeFrame, replyPending)
+	p.wait()
+	if !f.pending.Load() {
+		t.Fatal("lost proxy restoration after closing TUN")
+	}
+	f.recover()
+	if f.pending.Load() {
+		t.Fatal("proxy recovery never completed")
+	}
+	f.check(t, "lock recover open start enable disable disable disable close unlock lock recover unlock")
+}
+
 func TestMacServiceExclusiveLease(t *testing.T) {
 	f := drivers(t)
 	owner := f.connect(t)
@@ -473,24 +554,33 @@ func TestMacServiceProtocolErrors(t *testing.T) {
 	for _, frame := range []string{
 		`{"Op":"open","Tun":{"MTU":1500,"Path":"/tmp/device"}}`,
 		`{"Op":"proxy","Port":80}`, `{"Op":"run"}`, `{"Op":"ping"}{}`, "",
+		`{"Op":"tun-proxy","Port":80}`, `{"Op":"unproxy","Port":17891}`,
 	} {
 		p := f.connect(t)
 		p.send(frame)
 		p.wait()
 		f.check(t, "")
 	}
-	for _, frame := range []string{startFrame, closeFrame} {
+	for _, frame := range []string{startFrame, closeFrame, tunProxyFrame, unproxyFrame} {
 		p := f.connect(t)
 		p.exchange(frame, replyLost)
 		p.wait()
 		f.check(t, "lock recover unlock")
 	}
-	for _, frame := range []string{openFrame, "{"} {
+	for _, frame := range []string{openFrame, "{", tunProxyFrame, unproxyFrame} {
 		p := f.connect(t)
 		p.exchange(proxyFrame, replyOK)
 		p.send(frame)
 		p.wait()
 		f.check(t, "lock recover enable disable unlock")
+	}
+	for _, frame := range []string{tunProxyFrame, unproxyFrame} {
+		f := drivers(t)
+		p := f.connect(t)
+		p.exchange(openFrame, replyOK).Close()
+		p.send(frame)
+		p.wait()
+		f.check(t, "lock recover open close unlock")
 	}
 }
 

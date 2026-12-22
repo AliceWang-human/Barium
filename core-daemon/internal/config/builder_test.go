@@ -35,6 +35,19 @@ func checkDesktopConfig(t *testing.T, eng *engine.Engine, raw string, st model.A
 	}
 }
 
+// buildSingleNodeRuntimeConfig builds through the live topology entry point
+// (the only production path, rpc/fullsub.go) with a single active profile.
+// It replaces the removed dead-code builder.BuildRuntimeConfig, whose
+// semantics had diverged from the shipped path.
+func buildSingleNodeRuntimeConfig(cfg model.ProxyConfig, settings model.AppSettings, rules []model.RoutingRule, ruleSetPaths map[string]string, selfExecPath string) (string, error) {
+	profiles := []model.ProxyProfile{{ID: 1, GroupID: 1, Name: "Node", Protocol: cfg.Protocol, Config: cfg}}
+	built, err := config.BuildRuntimeConfigWithTopology(1, profiles, nil, settings, rules, ruleSetPaths, selfExecPath)
+	if err != nil {
+		return "", err
+	}
+	return built.ConfigJSON, nil
+}
+
 func TestSingBox1146DesktopConfigsAndPerAppRules(t *testing.T) {
 	tmpDir := t.TempDir()
 	eng := engine.New(filepath.Join(tmpDir, "work"), filepath.Join(tmpDir, "tmp"))
@@ -137,16 +150,16 @@ func TestSingBox1146DesktopConfigsAndPerAppRules(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			st := tc.settings()
-			cfgJson, err := config.BuildRuntimeConfig(tc.cfg, st, rules, rsPaths, os.Args[0])
+			cfgJson, err := buildSingleNodeRuntimeConfig(tc.cfg, st, rules, rsPaths, os.Args[0])
 			if err != nil {
-				t.Fatalf("BuildRuntimeConfig error: %v", err)
+				t.Fatalf("buildSingleNodeRuntimeConfig error: %v", err)
 			}
 			checkDesktopConfig(t, eng, cfgJson, st)
 		})
 	}
 }
 
-func TestPerAppScopeInBothRuntimeBuilders(t *testing.T) {
+func TestPerAppScopeInRuntimeBuilders(t *testing.T) {
 	cfg := model.DefaultProxyConfig()
 	cfg.Protocol = model.ProtocolVLESS
 	cfg.Server = "example.com"
@@ -171,7 +184,7 @@ func TestPerAppScopeInBothRuntimeBuilders(t *testing.T) {
 			st := model.DefaultAppSettings()
 			st.TunEnabled, st.PerAppEnabled = tc.tun, true
 			st.PerAppBypassMode, st.PerAppEntries = tc.bypass, tc.entries
-			single, err := config.BuildRuntimeConfig(cfg, st, nil, nil, "")
+			single, err := buildSingleNodeRuntimeConfig(cfg, st, nil, nil, "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -609,8 +622,8 @@ func TestMissingNonDirectRuleSetFailsClosedUnderDirectFallback(t *testing.T) {
 	if _, err := config.BuildRuntimeConfigWithScopedTopology(1, []model.ProxyProfile{p}, nil, nil, s, rules, nil, ""); err == nil {
 		t.Fatal("expected missing non-direct rule-set under direct fallback to fail closed")
 	}
-	if _, err := config.BuildRuntimeConfig(p.Config, s, rules, nil, ""); err == nil {
-		t.Fatal("expected BuildRuntimeConfig to reject missing non-direct rule-set under direct fallback")
+	if _, err := buildSingleNodeRuntimeConfig(p.Config, s, rules, nil, ""); err == nil {
+		t.Fatal("expected single-node build to reject missing non-direct rule-set under direct fallback")
 	}
 
 	// Even with final=proxy, a missing proxy rule-set before a lower-priority direct rule must fail closed.
@@ -631,8 +644,8 @@ func TestMissingNonDirectRuleSetFailsClosedUnderDirectFallback(t *testing.T) {
 	if _, err := config.BuildRuntimeConfigWithScopedTopology(1, []model.ProxyProfile{p}, nil, nil, s, disjointNetRules, nil, ""); err != nil {
 		t.Fatalf("expected disjoint TCP/UDP rules to succeed under final=proxy, got %v", err)
 	}
-	if _, err := config.BuildRuntimeConfig(p.Config, s, disjointNetRules, nil, ""); err != nil {
-		t.Fatalf("expected BuildRuntimeConfig disjoint TCP/UDP rules to succeed, got %v", err)
+	if _, err := buildSingleNodeRuntimeConfig(p.Config, s, disjointNetRules, nil, ""); err != nil {
+		t.Fatalf("expected single-node build disjoint TCP/UDP rules to succeed, got %v", err)
 	}
 	overlapNetRules := []model.RoutingRule{
 		{Name: "Office TCP Proxy", Enabled: true, RuleSets: "office", Network: "tcp", Outbound: "proxy"},
@@ -646,7 +659,7 @@ func TestMissingNonDirectRuleSetFailsClosedUnderDirectFallback(t *testing.T) {
 		{Name: "Office 443 Proxy", Enabled: true, RuleSets: "office", Ports: "443", Outbound: "proxy"},
 		{Name: "DNS 53 Direct", Enabled: true, Ports: "53", Outbound: "direct"},
 	}
-	if _, err := config.BuildRuntimeConfig(p.Config, s, disjointPortRules, nil, ""); err != nil {
+	if _, err := buildSingleNodeRuntimeConfig(p.Config, s, disjointPortRules, nil, ""); err != nil {
 		t.Fatalf("expected disjoint port rules to succeed under final=proxy, got %v", err)
 	}
 
@@ -654,7 +667,7 @@ func TestMissingNonDirectRuleSetFailsClosedUnderDirectFallback(t *testing.T) {
 	androidOnlyRule := []model.RoutingRule{
 		{Name: "Android App Direct", Enabled: true, Packages: "com.example.app", Domains: "android-only.example.org", Outbound: "direct"},
 	}
-	outJSON, err := config.BuildRuntimeConfig(p.Config, s, androidOnlyRule, nil, "")
+	outJSON, err := buildSingleNodeRuntimeConfig(p.Config, s, androidOnlyRule, nil, "")
 	if err != nil {
 		t.Fatalf("build config with android-only package rule: %v", err)
 	}
@@ -668,7 +681,7 @@ func TestMissingNonDirectRuleSetFailsClosedUnderDirectFallback(t *testing.T) {
 	scopedQuic := []model.RoutingRule{
 		{Name: "Single App QUIC", Enabled: true, Packages: "com.example.mobile", Network: "udp", Ports: "443", Outbound: "block"},
 	}
-	singleGlobal, err := config.BuildRuntimeConfig(p.Config, globalSettings, scopedQuic, nil, "")
+	singleGlobal, err := buildSingleNodeRuntimeConfig(p.Config, globalSettings, scopedQuic, nil, "")
 	if err != nil {
 		t.Fatalf("build GLOBAL single config: %v", err)
 	}

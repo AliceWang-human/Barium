@@ -51,7 +51,7 @@ func TestMacApplicationRouteConfig(t *testing.T) {
 	}
 	for _, bypass := range []bool{true, false} {
 		st.PerAppBypassMode = bypass
-		raw, err := config.BuildRuntimeConfig(cfg, st, nil, nil, "")
+		raw, err := buildSingleNodeRuntimeConfig(cfg, st, nil, nil, "")
 		if err != nil {
 			t.Fatal(err)
 		}

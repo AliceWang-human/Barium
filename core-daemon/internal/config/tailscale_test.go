@@ -55,9 +55,9 @@ func TestTailscaleRuntimeConfigGeneration(t *testing.T) {
 		rules := []model.RoutingRule{
 			{ID: 1, Name: "TS Exit", Enabled: true, DomainSuffixes: "corp.example", Outbound: "tailscale"},
 		}
-		raw, err := config.BuildRuntimeConfig(cfg, settings, rules, nil, "")
+		raw, err := buildSingleNodeRuntimeConfig(cfg, settings, rules, nil, "")
 		if err != nil {
-			t.Fatalf("BuildRuntimeConfig failed: %v", err)
+			t.Fatalf("buildSingleNodeRuntimeConfig failed: %v", err)
 		}
 		if strings.Contains(raw, `"tailscale"`) {
 			t.Fatalf("unexpected tailscale endpoint when disabled")
@@ -89,9 +89,9 @@ func TestTailscaleRuntimeConfigGeneration(t *testing.T) {
 		rules := []model.RoutingRule{
 			{ID: 1, Name: "Via Tailscale", Enabled: true, DomainSuffixes: "corp.example", Outbound: "tailscale"},
 		}
-		raw, err := config.BuildRuntimeConfig(cfg, settings, rules, nil, "")
+		raw, err := buildSingleNodeRuntimeConfig(cfg, settings, rules, nil, "")
 		if err != nil {
-			t.Fatalf("BuildRuntimeConfig failed: %v", err)
+			t.Fatalf("buildSingleNodeRuntimeConfig failed: %v", err)
 		}
 		var doc map[string]any
 		if err := json.Unmarshal([]byte(raw), &doc); err != nil {
@@ -128,7 +128,7 @@ func TestTailscaleRuntimeConfigGeneration(t *testing.T) {
 		settings.OutboundMode = "GLOBAL"
 		settings.BypassLanInCore = false
 		settings.Tailscale.Enabled = true
-		raw, err := config.BuildRuntimeConfig(cfg, settings, nil, nil, "")
+		raw, err := buildSingleNodeRuntimeConfig(cfg, settings, nil, nil, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -142,9 +142,9 @@ func TestTailscaleRuntimeConfigGeneration(t *testing.T) {
 			Enabled:    true,
 			DetourMode: "PROXY",
 		}
-		raw, err := config.BuildRuntimeConfig(cfg, settings, nil, nil, "")
+		raw, err := buildSingleNodeRuntimeConfig(cfg, settings, nil, nil, "")
 		if err != nil {
-			t.Fatalf("BuildRuntimeConfig DIRECT failed: %v", err)
+			t.Fatalf("buildSingleNodeRuntimeConfig DIRECT failed: %v", err)
 		}
 		if strings.Contains(raw, `"detour": "proxy"`) {
 			t.Fatalf("DIRECT mode must not emit detour=proxy on tailscale endpoint")
@@ -160,7 +160,7 @@ func TestTailscaleRuntimeConfigGeneration(t *testing.T) {
 			Enabled:    true,
 			ControlUrl: "ftp://bad.example.com",
 		}
-		if _, err := config.BuildRuntimeConfig(cfg, settings, nil, nil, ""); err == nil {
+		if _, err := buildSingleNodeRuntimeConfig(cfg, settings, nil, nil, ""); err == nil {
 			t.Fatalf("expected invalid controlUrl error")
 		}
 	})

@@ -76,6 +76,38 @@ function desktop(edition = 'release', width = 1120) {
   return { store, window, nodes, render, shortcut }
 }
 
+test('release sidebar follows the active paths and never infers a start mode from saved switches', () => {
+  const f = desktop()
+  const calls = []
+  const status = { state: 'STOPPED', mixedPort: 17891, serverInstanceId: 'A',
+    macNetwork: { edition: 'release', systemProxy: true, tun: true }, tunActive: true, systemProxyActive: true }
+  f.store.setState({ settings: { language: 'ZH_CN', systemProxyEnabled: true, tunEnabled: true }, status,
+    toggleCore: rendered => calls.push(rendered) })
+  const button = label => f.nodes.find(n => n.tag === 'button' && n['aria-label'] === label)
+  f.render()
+  assert.ok(f.nodes.some(n => n.children === '未连接'))
+  assert.ok(!f.nodes.some(n => n.children === '系统代理 + TUN'))
+  button('点击连接').onClick()
+  assert.equal(calls[0].status, status)
+  assert.equal(calls[0].macMode, undefined)
+  f.store.setState({ macNetworkAction: 'start' })
+  f.render()
+  assert.equal(button('取消连接').disabled, false)
+  button('取消连接').onClick()
+  f.store.setState({ macNetworkAction: null, settings: { language: 'ZH_CN' } })
+  for (const [systemProxyActive, tunActive, label] of [
+    [true, false, '系统代理'], [true, true, '系统代理 + TUN'], [false, true, 'TUN'], [false, false, '127.0.0.1:17891']
+  ]) {
+    const running = { ...status, state: 'RUNNING', systemProxyActive, tunActive }
+    f.store.setState({ status: running })
+    f.render()
+    assert.ok(f.nodes.some(n => n.children === label), label)
+    button('点击断开').onClick()
+    assert.equal(calls.at(-1).status, running)
+  }
+  assert.equal(calls.length, 6)
+})
+
 for (const edition of ['release', 'lab']) {
   test(edition + ' sidebar has two states, one fixed toggle and no duplicate title bar action', () => {
     const f = desktop(edition)

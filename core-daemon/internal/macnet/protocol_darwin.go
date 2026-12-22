@@ -50,11 +50,11 @@ type Request struct {
 
 func (r Request) valid() bool {
 	switch r.Op {
-	case "proxy":
+	case "proxy", "tun-proxy":
 		return r.Tun == nil && r.Port >= 1024 && r.Port <= 65535 && len(r.Bypass) <= 512
 	case "open":
 		return r.Tun != nil && r.Port == 0 && len(r.Bypass) == 0 && len(r.Tun.Exclude) <= 11
-	case "ping", "clean", "start", "close":
+	case "ping", "clean", "start", "close", "unproxy":
 		return r.Tun == nil && r.Port == 0 && len(r.Bypass) == 0
 	}
 	return false
@@ -139,11 +139,17 @@ func send(c *net.UnixConn, r Request) error {
 }
 
 func readReply(c *net.UnixConn, wantFD bool) (int, error) {
-	var data [1]byte
-	oob := make([]byte, unix.CmsgSpace(4))
 	if c.SetReadDeadline(time.Now().Add(Timeout)) != nil {
 		return -1, ErrLost
 	}
+	return receiveReply(c, wantFD)
+}
+
+// The TUN monitor also reads while idle. Its sender sets a deadline only
+// when a command is in flight.
+func receiveReply(c *net.UnixConn, wantFD bool) (int, error) {
+	var data [1]byte
+	oob := make([]byte, unix.CmsgSpace(4))
 	n, anc, flags, _, err := c.ReadMsgUnix(data[:], oob)
 	if err != nil || n != 1 {
 		return -1, ErrLost

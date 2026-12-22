@@ -184,6 +184,8 @@ test('Mac release onboarding and guide do not inherit Windows instructions or th
       const text = f.render()
       assert.match(text, /TUN/)
       assert.match(text, /系[统統]代理|System Proxy/)
+      assert.doesNotMatch(text, /只能选一种|只能選一種|Choose either|both switches off|只保存选择|keeps the local port open/)
+      if (file === 'ModeGuideDialog') assert.match(text, /关闭 TUN 会保留系统代理|關閉 TUN 會保留系統代理|Turning off TUN leaves System Proxy on/)
       assert.doesNotMatch(text, /Windows|Barium Lab|UAC|App Bridge|透明代理|HacBox/)
       f.state.status.macNetwork.edition = 'lab'
       assert.doesNotMatch(f.render(), /TUN|系[统統]代理|System Proxy/)
@@ -203,8 +205,10 @@ test('Mac release mode prompts separate explicit installation from a status chec
     assert.match(text, /Network permissions/)
     assert.match(text, /macOS administrator prompt/)
     assert.match(text, /starts on demand and exits after restoring network settings/)
-    assert.match(text, /local port works without approval/)
+    assert.match(text, /After approval, press Connect or use the switch again/)
     assert.match(text, mode === 'tun' ? /TUN/ : /System Proxy/)
+    f.state.status.macNetwork = { edition: 'release', tun: true, systemProxy: true }
+    assert.match(f.render(), mode === 'tun' ? /System Proxy \+ TUN/ : /use System Proxy\./)
     assert.ok(f.find('AppProxyPage'))
     assert.equal(f.find('PrismDialog').closeLabel, 'Close')
     assert.equal(f.nodes.some(n => n.type === 'password'), false)

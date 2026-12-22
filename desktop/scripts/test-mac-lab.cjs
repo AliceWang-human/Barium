@@ -371,38 +371,38 @@ test('release tray requires a matching core, current endpoint and a valid grant 
   assert.equal(f.find('TUN Mode').enabled,false)
   assert.equal(f.find('System Proxy (Recovery pending)').enabled,false)
   refresh('release',17892,true)
-  const edits = []
+  const starts = []
   f.rpc.reply = (method, params, snap) => {
-    if (method === 'settings/update') edits.push(JSON.parse(JSON.stringify(params)))
+    if (method === 'core/start') starts.push({ ...params })
     return snap
   }
   await toggle('tunEnabled')
-  assert.equal(edits.length,1)
-  assert.deepEqual(edits[0].settings,{systemProxyEnabled:false,tunEnabled:true})
-  assert.equal(edits[0].reloadIfRunning,true)
   await toggle('systemProxyEnabled')
-  assert.deepEqual(edits[1].settings,{systemProxyEnabled:true,tunEnabled:false})
+  assert.deepEqual(starts,[{macMode:'tun'}, {macMode:'systemProxy'}])
+  assert.equal(f.calls.includes('settings/update'),false)
   assert.equal(messages.length,0)
 })
 
-test('tray Start offers in-app consent for a saved mode, never grants, launches or blocks Stop', async () => {
-  for (const mode of ['systemProxy', 'tun']) {
+test('tray Start requests System Proxy consent regardless of saved mode, never grants, launches or blocks Stop', async () => {
+  for (const mode of ['systemProxy', 'tun', null]) {
     const f = nativeTray('en', undefined, 'darwin', release)
     const events = []
     f.tray.getWindow = () => ({ webContents: { send: (_, event) => events.push({ ...event }) } })
     const refresh = (rev, state, authorized) => f.refresh('EN', state, 17891, 17891, rev, 1, {
-      settings: { language: 'EN', mixedPort: 17891, [mode + 'Enabled']: true },
-      status: { state, mixedPort: 17891, macNetwork: { edition: 'release', [mode]: true } },
+      settings: { language: 'EN', mixedPort: 17891, systemProxyEnabled: mode === 'systemProxy', tunEnabled: mode === 'tun' },
+      status: { state, mixedPort: 17891, macNetwork: { edition: 'release', systemProxy: true, tun: true } },
       privilege: { platform: 'darwin', serviceInstalled: true, serviceRunning: false, tunReady: authorized,
         message: authorized ? '' : 'mac_network_update_required' }
     })
     refresh(1, 'STOPPED', false)
-    const item = f.find(mode === 'tun' ? 'TUN Mode (Not authorized)' : 'System Proxy (Not authorized)')
-    assert.ok(item.enabled && item.checked)
+    for (const label of ['TUN Mode (Not authorized)', 'System Proxy (Not authorized)']) {
+      assert.equal(f.find(label).enabled, false)
+      assert.equal(f.find(label).checked, false)
+    }
     const start = f.find('Start Proxy')
     start.click()
     await flush()
-    assert.deepEqual(events, [{ method: 'event/macGrantRequested', params: mode }])
+    assert.deepEqual(events, [{ method: 'event/macGrantRequested', params: 'systemProxy' }])
     assert.deepEqual(f.calls, ['show'])
     refresh(2, 'STOPPED', true)
     start.click()
@@ -415,6 +415,96 @@ test('tray Start offers in-app consent for a saved mode, never grants, launches 
     await f.tray.performAction({ type: 'toggleCore' })
     assert.equal(f.calls.at(-1), 'core/stop')
   }
+})
+
+test('release tray switches follow the live session, disconnect together and restart with System Proxy', async () => {
+  const f = nativeTray('en', undefined, 'darwin', release)
+  const writes = []
+  let rev = 0
+  const sync = (state, systemProxyActive, tunActive, saved = { systemProxyEnabled: false, tunEnabled: false }) => {
+    f.refresh('EN', state, 17891, 17891, ++rev, 1, {
+      settings: { language: 'EN', mixedPort: 17891, ...saved },
+      privilege: { platform: 'darwin', serviceInstalled: true, tunReady: true },
+      status: { state, mixedPort: 17891, systemProxyActive, tunActive,
+        macNetwork: { edition: 'release', systemProxy: true, tun: true } }
+    })
+  }
+  f.rpc.reply = (method, params, snap) => {
+    if (method !== 'state/get') writes.push([method, params && JSON.parse(JSON.stringify(params))])
+    return snap
+  }
+  const click = async (label, method, params) => {
+    assert.equal(f.find(label).enabled, true)
+    f.find(label).click()
+    await flush()
+    assert.deepEqual(writes.splice(0), [[method, params]])
+  }
+  const check = (proxy, tun) => {
+    assert.equal(f.find('System Proxy').checked, proxy)
+    assert.equal(f.find('TUN Mode').checked, tun)
+  }
+  const update = (tunEnabled, reloadIfRunning = true) => ({
+    fields: ['systemProxyEnabled', 'tunEnabled'], settings: { systemProxyEnabled: true, tunEnabled }, reloadIfRunning
+  })
+  sync('STOPPED', false, false, { systemProxyEnabled: true, tunEnabled: true })
+  check(false, false)
+  await click('Start Proxy', 'core/start', { macMode: 'systemProxy' })
+  sync('RUNNING', true, false)
+  check(true, false)
+  await click('TUN Mode', 'settings/update', update(true))
+  sync('RUNNING', true, true)
+  check(true, true)
+  await click('TUN Mode', 'settings/update', update(false))
+  await click('System Proxy', 'core/stop')
+  sync('STOPPED', true, true, { systemProxyEnabled: true, tunEnabled: true })
+  check(false, false)
+  await click('Start Proxy', 'core/start', { macMode: 'systemProxy' })
+  sync('RUNNING', true, false)
+  await click('System Proxy', 'core/stop')
+  await click('Stop Proxy', 'core/stop')
+  sync('RUNNING', false, false)
+  check(false, false)
+  await click('System Proxy', 'settings/update', update(false, false))
+  sync('RUNNING', false, true)
+  check(false, true)
+  await click('System Proxy', 'settings/update', update(true))
+  await click('TUN Mode', 'core/stop')
+})
+
+test('release tray rejects stale live flags, changed grants, pending cleanup and missing System Proxy support', async () => {
+  const f = nativeTray('en', undefined, 'darwin', release)
+  const sync = (rev, changes = {}) => f.refresh('EN', 'RUNNING', 17891, 17891, rev, 1, {
+    settings: { language: 'EN', mixedPort: 17891, systemProxyEnabled: false, tunEnabled: false },
+    privilege: { platform: 'darwin', serviceInstalled: true, tunReady: true },
+    status: { state: 'RUNNING', mixedPort: 17891, systemProxyActive: true, tunActive: false,
+      macNetwork: { edition: 'release', systemProxy: true, tun: true }, ...changes }
+  })
+  sync(1)
+  await flush()
+  f.open()
+  const stale = f.find('TUN Mode')
+  sync(2, { tunActive: true })
+  stale.click()
+  f.close()
+  await flush()
+  assert.deepEqual(f.calls, [])
+  f.rpc.reply = (_, __, snap) => ({ ...snap, snapshotRevision: 3, privilege: { ...snap.privilege, tunReady: false } })
+  f.find('TUN Mode').click()
+  await flush()
+  assert.deepEqual(f.calls, ['state/get'])
+  assert.equal(f.find('System Proxy').enabled, true)
+  assert.equal(f.find('TUN Mode').enabled, true)
+  sync(4, { coreCleanupPending: true })
+  for (const label of ['System Proxy', 'TUN Mode', 'Stop Proxy']) assert.equal(f.find(label).enabled, false)
+  sync(5, { systemProxyWaiting: true })
+  assert.equal(f.find('TUN Mode').enabled, false)
+  assert.equal(f.find('System Proxy').checked, false)
+  assert.equal(f.find('System Proxy').enabled, false)
+  assert.equal(f.find('Stop Proxy').enabled, true)
+  sync(6, { macNetwork: { edition: 'release', tun: true, systemProxy: false } })
+  assert.ok(!f.find('TUN Mode')?.enabled)
+  await f.tray.performAction({ type: 'toggleFlag', key: 'tunEnabled' })
+  assert.deepEqual(f.calls, ['state/get'])
 })
 
 test('release package carries only its own native core and identifier', () => {
@@ -517,6 +607,34 @@ test('Mac renderer skips unchanged routes without swallowing mixed patches or se
     settings.outboundMode = 'DIRECT'
     await selectProfile(4)
     assert.deepEqual(calls, ['settings/update', 'settings/update', 'profile/select', 'profile/select', 'profile/select'])
+  }
+})
+
+test('local network options wait for acknowledgement and resend only the intended field after failure', async () => {
+  for (const key of ['lowOverheadMode', 'campusBootstrapEnabled']) {
+    const { store, calls, rpc, snapshot, settings } = appStore()
+    settings[key] = false
+    store.setState({ settings: { ...settings } })
+    const change = () => store.getState().updateSettings({ [key]: true }, true)
+    rpc.reply = (method) => {
+      if (method === 'settings/update') throw new Error('simulated reload failure')
+      return { ...snapshot, snapshotRevision: 2 }
+    }
+    const failed = change()
+    assert.equal(store.getState().macNetworkAction, 'mode')
+    assert.equal(store.getState().settings[key], false)
+    assert.equal((await change()).error, 'busy')
+    assert.equal((await failed).ok, false)
+    assert.equal(store.getState().settings[key], false)
+    assert.equal(store.getState().macNetworkAction, null)
+    rpc.reply = (_, params) => {
+      assert.deepEqual([...params.fields], [key])
+      assert.equal(params.reloadIfRunning, true)
+      return { ...snapshot, settings: params.settings, snapshotRevision: 3 }
+    }
+    assert.equal((await change()).ok, true)
+    assert.equal(store.getState().settings[key], true)
+    assert.deepEqual(calls, ['settings/update', 'state/get', 'settings/update'])
   }
 })
 
@@ -814,7 +932,7 @@ test('Mac tray re-reads a rejected Stop and keeps the listener available for a r
   assert.equal(find('Start Proxy').enabled, true)
 })
 
-test('Mac tray labels the next intake and allows only the full stop retry after a deferred disconnect', async () => {
+test('Mac tray clears stopped switches and allows only the full stop retry after a deferred disconnect', async () => {
   const f = nativeTray('en', undefined, 'darwin', release)
   const sync = (revision, tunEnabled, deferred = false) => {
     const state = deferred ? 'RUNNING' : 'STOPPED'
@@ -826,10 +944,10 @@ test('Mac tray labels the next intake and allows only the full stop retry after 
     })
   }
   sync(1, true)
-  assert.equal(f.find('TUN Mode (On next connection)').checked, true)
+  assert.equal(f.find('TUN Mode').checked, false)
   sync(2, false)
-  const stale = f.find('System Proxy (On next connection)')
-  assert.equal(stale.checked, true)
+  const stale = f.find('System Proxy')
+  assert.equal(stale.checked, false)
   sync(3, false, true)
   await flush()
   stale.click()
@@ -886,21 +1004,17 @@ test('same-session menu refresh preserves retry-off intent and a failed switch d
   f.open()
   const turnOff = f.find('Retry turning off System Proxy')
   sync(2)
-  const writes = []
   f.rpc.reply = (method, params, snap) => {
-    if (method === 'settings/update') {
-      writes.push(JSON.parse(JSON.stringify(params)))
-      throw new Error('mac_proxy_restore_failed')
-    }
+    if (method === 'core/stop') throw new Error('mac_proxy_restore_failed')
     return snap
   }
   turnOff.click()
   turnOff.click()
   f.close()
   await flush()
-  assert.deepEqual(writes, [{ fields: ['systemProxyEnabled'], settings: { systemProxyEnabled: false }, reloadIfRunning: false }])
-  assert.deepEqual(f.calls, ['state/get', 'settings/update', 'state/get', 'show'])
+  assert.deepEqual(f.calls, ['state/get', 'core/stop', 'state/get', 'show'])
   assert.equal(f.find('Retry stop').enabled, true)
+  f.rpc.reply = (_method, _params, snap) => snap
   f.find('Retry stop').click()
   await flush()
   assert.equal(f.calls.at(-1), 'core/stop')
@@ -923,7 +1037,7 @@ test('release tray explains conflicts without leaking details or locking Stop on
     }
     await f.tray.performAction({ type: 'toggleFlag', key: 'systemProxyEnabled' })
     assert.ok(messages[0].detail.includes(label))
-    assert.doesNotMatch(messages[0].detail, /sensitive|mac_proxy_/)
+    assert.doesNotMatch(messages[0].detail, /sensitive|mac_proxy_|仅使用本地端口/)
     assert.equal(f.find('停止代理').enabled, true)
     f.find('停止代理').click()
     await flush()
@@ -1111,9 +1225,9 @@ test('Mac stale Start and Stop cannot invert a fresh state or operate on a repla
 })
 
 test('native Mac menu can cancel an outstanding start or mode change without waiting for the reply', async () => {
-  for (const kind of ['start', 'mode']) {
+  for (const kind of ['start', 'tunStart', 'mode']) {
     const f = nativeTray('en', undefined, 'darwin', release)
-    const state = kind === 'start' ? 'STOPPED' : 'RUNNING'
+    const state = kind === 'mode' ? 'RUNNING' : 'STOPPED'
     const status = { state, mixedPort: 17911, macNetwork: { edition: 'release', tun: true, systemProxy: true } }
     f.refresh('EN', state, 17911, 17911, 1, 0, {
       settings: { language: 'EN', mixedPort: 17911, tunEnabled: false, systemProxyEnabled: false },
@@ -1128,13 +1242,14 @@ test('native Mac menu can cancel an outstanding start or mode change without wai
         else first = () => resolve({ ...snap, snapshotRevision: 3, status: { state: 'RUNNING' } })
       })
     }
-    f.find(kind === 'start' ? 'Start Proxy' : 'System Proxy').click()
+    f.find(kind === 'start' ? 'Start Proxy' : kind === 'tunStart' ? 'TUN Mode' : 'System Proxy').click()
     await flush()
-    const stop = f.find(kind === 'start' ? 'Cancel connection' : 'Stop Proxy')
+    const stop = f.find(kind === 'mode' ? 'Stop Proxy' : 'Cancel connection')
     assert.ok(stop.enabled)
     stop.click()
     stop.click()
-    assert.deepEqual(f.calls, kind === 'start' ? ['core/start', 'core/stop'] : ['state/get', 'settings/update', 'core/stop'])
+    assert.deepEqual(f.calls, kind === 'start' ? ['core/start', 'core/stop'] :
+      ['state/get', kind === 'mode' ? 'settings/update' : 'core/start', 'core/stop'])
     second()
     await flush()
     first()
@@ -1311,7 +1426,7 @@ function patchFixture(build = release) {
   const helper = Buffer.from('current helper')
   const pin = require('node:crypto').createHash('sha256').update(helper).digest('hex')
   const f = { busy: false, current: false, running: false, active: false, pending: false, stopError: false }
-  const { CoreClient } = load('main/core-client.ts', {
+  const { CoreClient, RpcTimeoutError } = load('main/core-client.ts', {
     electron: { app: { isPackaged: true, getPath: () => '/fake' } },
     '../shared/types': load('shared/types.ts'), '../shared/mac-lab.json': build, 'node:net': {},
     'node:fs': {
@@ -1347,7 +1462,7 @@ function patchFixture(build = release) {
     core.checkMacNetwork(reply)
     return reply
   }
-  return { f, core, writes, calls }
+  return { f, core, writes, calls, RpcTimeoutError }
 }
 
 test('Mac patch blocks old privileged writes, keeps local mode and never installs automatically', async () => {
@@ -1356,6 +1471,9 @@ test('Mac patch blocks old privileged writes, keeps local mode and never install
   assert.equal(info.privilege.serviceRunning, false)
   assert.equal(info.privilege.message, 'mac_network_update_required')
   await core.call('core/start')
+  for (const macMode of ['systemProxy', 'tun']) {
+    await assert.rejects(core.call('core/start', { macMode }), /service_required/)
+  }
   f.active = true
   await assert.rejects(core.call('core/start'), /service_required/)
   for (const key of ['systemProxyEnabled', 'tunEnabled']) {
@@ -1432,22 +1550,23 @@ test('Mac stop from tray, dashboard and sidebar coalesces and can retry after fa
   f.stopError = true
   const stop = () => Promise.allSettled(Array.from({ length: 3 }, () => core.call('core/stop')))
   assert.ok((await stop()).every(x => x.status === 'rejected'))
-  assert.deepEqual(calls, ['core/stop', 'state/get'])
+  assert.deepEqual(calls, ['core/stop'])
   f.stopError = false
   assert.ok((await stop()).every(x => x.status === 'fulfilled'))
-  assert.deepEqual(calls, ['core/stop', 'state/get', 'core/stop'])
+  assert.deepEqual(calls, ['core/stop', 'core/stop'])
 })
 
 test('lost Stop replies only succeed after checking the same idle core and detached network', async () => {
-  for (const outcome of ['idle', 'proxy', 'tun', 'pending', 'replacement', 'wrong edition', 'offline']) {
-    const { core, calls } = patchFixture()
+  for (const outcome of ['idle', 'proxy', 'tun', 'pending', 'cleanup', 'legacy cleanup', 'replacement', 'wrong edition', 'offline']) {
+    const { core, calls, RpcTimeoutError } = patchFixture()
     core.sendRawCall = async method => {
       calls.push(method)
-      if (method === 'core/stop') throw new Error('reply lost')
+      if (method === 'core/stop') throw new RpcTimeoutError('reply lost')
       if (outcome === 'offline') throw new Error('offline')
       if (outcome === 'replacement') core.child = {}
       return { status: {
         state: 'STOPPED', macNetwork: { edition: outcome === 'wrong edition' ? 'lab' : 'release' },
+        coreCleanupPending: outcome === 'cleanup', lastError: outcome === 'legacy cleanup' ? 'core_restart_required' : '',
         systemProxyActive: outcome === 'proxy', tunActive: outcome === 'tun', proxyRecoveryPending: outcome === 'pending'
       } }
     }

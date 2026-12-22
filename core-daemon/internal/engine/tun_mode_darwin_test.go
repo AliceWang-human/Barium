@@ -12,7 +12,7 @@ import (
 	"github.com/sagernet/sing-box/option"
 )
 
-// Exercise both real builders and the full core configuration checker.
+// Exercise the live topology builder and the full core configuration checker.
 // Never call Start, create a system device or publish a DNS entry.
 func TestMacTunDesktopConfigs(t *testing.T) {
 	e := New(t.TempDir(), t.TempDir())
@@ -33,15 +33,11 @@ func TestMacTunDesktopConfigs(t *testing.T) {
 			s := model.DefaultAppSettings()
 			s.TunEnabled, s.BypassLan, s.OutboundMode = true, test.bypass, "DIRECT"
 			s.TunStack, s.TunMtu, s.Ipv6Mode = test.stack, test.mtu, test.ipv6
-			raw, err := config.BuildRuntimeConfig(model.ProxyConfig{}, s, nil, nil, "")
-			if err != nil {
-				t.Fatal(err)
-			}
 			topology, err := config.BuildRuntimeConfigWithTopology(-1, nil, nil, s, nil, nil, "")
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, cfg := range []string{raw, topology.ConfigJSON} {
+			for _, cfg := range []string{topology.ConfigJSON} {
 				if _, err := parseNetworkOptions(e.newBaseContext(), cfg, false); err == nil {
 					t.Fatal("TUN from a profile bypassed the local switch")
 				}

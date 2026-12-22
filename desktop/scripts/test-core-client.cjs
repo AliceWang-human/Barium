@@ -28,7 +28,7 @@ function fixture(platform = 'darwin', edition = 'lab', files = new Map()) {
     requests.push(req)
     if (state.blocked.has(req.method)) return
     if (state.fail === req.method) {
-      const error = { code: -32000, message: 'mac_proxy_restore_failed: simulated lock' }
+      const error = { code: -32000, message: state.failMessage || 'mac_proxy_restore_failed: simulated lock' }
       queueMicrotask(() => output.emit('data', Buffer.from(JSON.stringify({ id: req.id, error }) + '\n')))
       return
     }
@@ -151,7 +151,8 @@ test('update checks never start an offline core, disconnect a busy proxy, or acc
   assert.equal(children.length, 0)
   await client.connect()
   for (const change of [{ state: 'RUNNING' }, { state: 'STARTING' }, { systemProxyActive: true },
-    { tunActive: true }, { systemProxyWaiting: true }, { macStopDeferred: true }, { proxyRecoveryPending: true },
+    { tunActive: true }, { systemProxyWaiting: true }, { macStopDeferred: true }, { proxyRecoveryPending: true }, { coreCleanupPending: true },
+    { lastError: 'core_stop_timeout: core_restart_required' },
     { macNetwork: undefined }, { systemProxyActive: undefined }]) {
     state.observed = { ...idleForUpdate, ...change }
     await assert.rejects(client.commitMacUpdate(() => assert.fail('replaced')), /mac_update_busy/)
@@ -697,7 +698,8 @@ test('release quit timeout does not kill or replace its original child', async (
 })
 
 test('Mac quit accepts a lost stop reply only when the same core confirms clean shutdown', async () => {
-  for (const patch of [{}, { state: 'RUNNING' }, { systemProxyActive: true }, { tunActive: true }, { proxyRecoveryPending: true }]) {
+  for (const patch of [{}, { state: 'RUNNING' }, { systemProxyActive: true }, { tunActive: true }, { proxyRecoveryPending: true },
+    { coreCleanupPending: true }, { lastError: 'core_stop_timeout: core_restart_required' }, { macStopDeferred: true }]) {
     const { client, children, state, tick } = fixture('darwin', 'release')
     await client.connect()
     state.blocked.add('core/stop')
@@ -724,5 +726,22 @@ test('Mac stop supersedes a start waiting on connect and coalesces duplicate sto
     assert.equal(methods().filter(m => m === 'core/start').length, 0)
     await client.call('core/start')
     assert.equal(methods().at(-1), 'core/start')
+  }
+})
+
+test('explicit stop errors cannot be reconciled as lost acknowledgements', async () => {
+  for (const message of ['core_stop_timeout: core_restart_required', 'mac_proxy_restore_failed', 'unexpected failure']) {
+    const { client, state, methods } = fixture('darwin', 'release')
+    await client.connect()
+    state.observed = idleForUpdate
+    state.fail = 'core/stop'
+    state.failMessage = message
+    await assert.rejects(client.call('core/stop'), err => err.message === message)
+    assert.equal(methods().at(-1), 'core/stop')
+    state.fail = null
+    state.observed = {...idleForUpdate, coreCleanupPending:true}
+    await assert.rejects(client.assertMacUpdateIdle(), /mac_update_busy/)
+    state.observed = idleForUpdate
+    await client.assertMacUpdateIdle()
   }
 })

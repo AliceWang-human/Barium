@@ -20,22 +20,27 @@ exec /usr/bin/sandbox-exec -D ROOT="$TMPDIR" -D HOME="$HOME" -p '(version 1)
 (deny network*)
 (allow network-bind network-inbound (local ip "localhost:*"))
 (allow network-outbound (remote tcp "localhost:*"))
-(deny network-outbound (remote tcp "localhost:17891") (remote tcp "localhost:17890") (remote tcp "localhost:2080"))
+(deny network-outbound (remote tcp "localhost:17891") (remote tcp "localhost:17890") (remote tcp "localhost:2080") (remote tcp "localhost:10808"))
 ' "$@"
 FENCE
 chmod 700 "$scratch/fence"
 tags=with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_openvpn,with_openconnect,with_tailscale
-cases='^Test(Mac.*|PerAppScopeInBothRuntimeBuilders|StoreSaveProfileAndRuleRollbackOnWriteFailure|StoreChainRemapDoesNotMutateHeldSnapshotOrRollbackCopy|EnvelopeEncryptDecryptAndCrossPlatformMerge|WebDAVRoundTrip|LegacyNullSnapshotProjectsTargetModeList|MergeSettingsClearsExplicitEmptyPerAppListsAndProjectsMode|ImportBackupMixedPortConflictPreservesControllerSecret|LabDefaultAndImportedDeviceSettings|EffectiveSysProxyBypassIsolatesActiveProfile|SystemProxyToggleRollsBackOnDriverFailure|CombinedPerAppModeAndListUpdateSurvivesCloudSync|RefreshSkipsCoreReloadWhenEffectiveConfigUnchanged|RefreshPreservesExistingNodesWhenProxyProviderReturns503|RefreshDiscardsStaleResponseWhenGroupEditedMidFlight|PolicySelectionBackgroundRefresh|RefreshRetainsNodeTraffic|SubscriptionTrafficWaitsForCommit|InvalidOnlyRefreshRejectedAndPreservesWorkingNodes|YAMLRefreshZeroValidNodesPreservesExisting|ProviderEmptyNodesRefreshPreservesExisting|PartialProviderFailurePreservesScopedGroupAndOldNodes)$'
+cases='^Test(Mac.*|PerAppScopeInRuntimeBuilders|StoreSaveProfileAndRuleRollbackOnWriteFailure|StoreChainRemapDoesNotMutateHeldSnapshotOrRollbackCopy|EnvelopeEncryptDecryptAndCrossPlatformMerge|WebDAVRoundTrip|LegacyNullSnapshotProjectsTargetModeList|MergeSettingsClearsExplicitEmptyPerAppListsAndProjectsMode|ImportBackupMixedPortConflictPreservesControllerSecret|LabDefaultAndImportedDeviceSettings|EffectiveSysProxyBypassIsolatesActiveProfile|SystemProxyToggleRollsBackOnDriverFailure|CombinedPerAppModeAndListUpdateSurvivesCloudSync|RefreshSkipsCoreReloadWhenEffectiveConfigUnchanged|RefreshPreservesExistingNodesWhenProxyProviderReturns503|RefreshDiscardsStaleResponseWhenGroupEditedMidFlight|PolicySelectionBackgroundRefresh|RefreshRetainsNodeTraffic|SubscriptionTrafficWaitsForCommit|InvalidOnlyRefreshRejectedAndPreservesWorkingNodes|YAMLRefreshZeroValidNodesPreservesExisting|ProviderEmptyNodesRefreshPreservesExisting|PartialProviderFailurePreservesScopedGroupAndOldNodes)$'
 cases="$cases|"'^Test(BackgroundHandoff.*|BackgroundShutdownOwnership|DegradedController.*|WireGuard.*|AmneziaWireGuardImport|SingBoxRoute.*|ImportedSingBoxRulesMatchOriginalConditions|RefreshPreservesSingBoxRuleScope|ProcessRulesNeverBecomeGlobalDNSPolicy|InvertedRules.*|SingBox1146DesktopConfigsAndPerAppRules|TailscaleSingBoxEngineValidation)$'
+cases="$cases|"'^Test(FindProcess|SniffTrigger|DnsTimeout|DoHFallbackBatchIsolation|Campus|CustomDns|IPv6Probe|ProbeIPv6|IPv4OnlyAdaptedDNS|StopWith|StopTimeout|CallWithTimeout|CloseBox|DrainTraffic|TrafficTracker|EngineStopIdempotent|RPCCleanup)'
+# Stage sources and rule fixtures inside the sandbox. The installed application
+# and the user's home (including a checkout under /Users) remain inaccessible.
+mkdir -p "$scratch/src"
+cp -R core-shared core-daemon app "$scratch/src/"
 (
-  cd core-shared
+  cd "$scratch/src/core-shared"
   echo "=== shared subscription rules and controller ==="
   go test -mod=readonly -trimpath -timeout=90s -exec "$scratch/fence" -count=3 -shuffle=on -tags "$tags" -v \
-    -run '^Test(SingBoxRoute|SuppressedController)' ./subscription ./controller
-  go vet -mod=readonly -tags "$tags" ./subscription ./controller ./topology ./override
+    -run '^Test(SingBoxRoute|SuppressedController|DoHFallback|NodeBootstrap|MultiplexConflict|ShadowsocksUOT|BuildDoHDestination|DoHTransport)' ./subscription ./controller ./runtime ./topology
+  go vet -mod=readonly -tags "$tags" ./subscription ./controller ./topology ./override ./runtime
 )
 (
-  cd core-daemon
+  cd "$scratch/src/core-daemon"
   packages=(./internal/parser ./internal/keychain ./internal/rpc ./internal/sysproxy ./internal/model ./internal/config ./internal/appbundle ./internal/engine ./internal/elevate ./internal/store ./internal/cloudsync ./cmd/hacbox-core)
   echo "=== minimal helper ==="
   go test -mod=readonly -trimpath -timeout=60s -exec "$scratch/fence" -count=3 -shuffle=on -v \

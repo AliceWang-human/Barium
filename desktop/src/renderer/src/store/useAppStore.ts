@@ -152,7 +152,7 @@ interface AppStoreState {
   applySnapshot: (snap: StateSnapshot) => void
   bootstrap: () => Promise<void>
   retryCore: () => Promise<void>
-  toggleCore: (rendered?: { status: CoreStatus | null; connectionEpoch: number; macCommandId?: number; settings?: AppSettings | null }) => Promise<void>
+  toggleCore: (rendered?: { status: CoreStatus | null; connectionEpoch: number; macCommandId?: number; settings?: AppSettings | null; macMode?: MacMode }) => Promise<void>
   updateSettings: (
     patch: Partial<AppSettings>,
     reloadIfRunning?: boolean,
@@ -892,9 +892,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           get().applySnapshot(ev.params as StateSnapshot)
         } else if (ev.method === 'event/macGrantRequested') {
           const { status, privilege, settings, macNetworkAction, macServiceAction } = get()
-          if (status?.state !== 'STOPPED' || status.proxyRecoveryPending || macNetworkAction || macServiceAction) return
-          const mode = macGrantNeeded(macEdition, settings, status, privilege)
-          if (mode && mode === ev.params) get().openTunPrompt(mode)
+          if (get().coreDisconnected || status?.state !== 'STOPPED' || status.proxyRecoveryPending || status.macStopDeferred ||
+            status.coreCleanupPending || macNetworkAction || macServiceAction ||
+            (ev.params !== 'systemProxy' && ev.params !== 'tun')) return
+          const mode = macGrantNeeded(macEdition, settings, status, privilege, ev.params)
+          if (mode) get().openTunPrompt(mode)
         } else if (ev.method === 'event/systemProxyCheck') {
           set({ systemProxyCheck: ev.params as SystemProxyCheck })
         } else if (ev.method === 'event/tailscaleStatus') {
@@ -1148,6 +1150,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const epoch = connectionEpoch
     // core/stop also retries recovery for a stopped Mac core with a retained record.
     const stop = st === 'RUNNING' || st === 'STARTING' || macNetworkAction === 'start' || macProxyWarning(status, settings)?.recovery
+    // Each Mac start chooses its intake atomically. The power button always
+    // starts System Proxy, even when the previous session also used TUN.
+    const macMode = rendered?.macMode ?? 'systemProxy'
     const command = macCommandId + 1
     const current = () => epoch === connectionEpoch && (!isMacDesktop || get().macCommandId === command)
     if (isMacDesktop) {
@@ -1160,13 +1165,14 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         rendered.settings.mixedPort !== settings?.mixedPort ||
         rendered.settings.selectedProfileId !== settings?.selectedProfileId
       )) return
-      const grant = !stop && macGrantNeeded(macEdition, settings, status, privilege)
+      const grant = !stop && macGrantNeeded(macEdition, settings, status, privilege, macMode)
       if (grant) return get().openTunPrompt(grant)
       set({ macCommandId: command, macNetworkAction: stop ? 'stop' : 'start', dismissedMacRecovery: null,
         ...(stop && cancelMacEgress()) })
     }
     try {
-      const snap = await window.hacbox.rpc<StateSnapshot>(stop ? 'core/stop' : 'core/start')
+      const snap = await window.hacbox.rpc<StateSnapshot>(stop ? 'core/stop' : 'core/start',
+        !stop && macEdition === 'release' ? { macMode } : undefined)
       if (current()) get().applySnapshot(snap)
     } catch (err) {
       if (!current()) return
@@ -1192,7 +1198,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       return { ok: false, error: 'mac_unsupported_mode' }
     }
     const networkEdit = perAppEdit || patch.mixedPort !== undefined || patch.systemProxyEnabled !== undefined ||
-      patch.tunEnabled !== undefined || (isMacDesktop && patch.outboundMode !== undefined)
+      patch.tunEnabled !== undefined || (isMacDesktop && (patch.outboundMode !== undefined ||
+        patch.lowOverheadMode !== undefined || patch.campusBootstrapEnabled !== undefined))
     const previousCommand = get().macCommandId
     const command = previousCommand + 1
     // A Stop supersedes an in-flight mode update. Its acknowledgement, not

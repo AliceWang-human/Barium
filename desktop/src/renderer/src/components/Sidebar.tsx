@@ -1,7 +1,7 @@
 import bariumIcon from '@/assets/barium.png'
 import labIcon from '@/assets/barium-lab.png'
 import { appName, isMacDesktop, isMacLab, macEdition } from '@/utils/identity'
-import { macPowerState, macProxyWarning, macText } from '@/utils/macAccess'
+import { macActiveModes, macPowerState, macProxyWarning, macText } from '@/utils/macAccess'
 import React from 'react'
 import { resolveStrings } from '@/i18n/strings'
 import { HacBoxAppIcon, HacIcon, type HacGlyph } from '@/prism/HacIcon'
@@ -85,8 +85,10 @@ export const Sidebar: React.FC = () => {
     : warning?.retry || (stop ? strings.tapToDisconnect : strings.tapToConnect)
   // The requested port can change before a restart has actually succeeded.
   const caps = desktopNetwork(macEdition, status?.macNetwork)
-  const activeMode = caps.tun && status?.tunActive ? 'TUN'
-    : caps.systemProxy && status?.systemProxyActive ? strings.systemProxy
+  const { proxyActive, tunActive } = macActiveModes(status)
+  const activeMode = caps.tun && tunActive && caps.systemProxy && proxyActive ? `${strings.systemProxy} + TUN`
+    : caps.tun && tunActive ? 'TUN'
+    : caps.systemProxy && proxyActive ? strings.systemProxy
       : caps.systemProxy && status?.systemProxyWaiting ? strings.winBridgeWaitingTag : ''
   const macStatus = offline ? macText(settings?.language)('内核离线', '核心離線', 'Core offline') : networkAction === 'stop' ? strings.statusDisconnecting
     : power.cancel ? strings.statusConnecting : warning ? warning.label : isRunning
@@ -242,7 +244,7 @@ export const Sidebar: React.FC = () => {
               <div className="flex items-center gap-2 min-w-0">
                 <PulsingStatusDot active={isRunning && !warning} color={dotColor} />
                 <div className="min-w-0">
-                  <div className={`font-semibold truncate leading-tight ${isMacDesktop && isRunning && !activeMode ? 'hb-mono text-[11px]' : 'text-[12.5px]'}`}>
+                  <div title={isMacDesktop ? macStatus : undefined} className={`font-semibold truncate leading-tight ${isMacDesktop && isRunning && !activeMode ? 'hb-mono text-[11px]' : 'text-[12.5px]'}`}>
                     {isMacDesktop ? macStatus : isRunning
                       ? settings?.outboundMode === 'DIRECT'
                         ? strings.modeDirect

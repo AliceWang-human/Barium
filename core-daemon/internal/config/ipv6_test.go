@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
+	coreruntime "github.com/hacrubin/hacbox/core-shared/runtime"
+	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/include"
 	"github.com/sagernet/sing-box/option"
 	singjson "github.com/sagernet/sing/common/json"
@@ -114,7 +116,9 @@ func TestIPv4OnlyAdaptedDNSValidatesWithSingBox(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal doc: %v", err)
 	}
-	ctx := include.Context(context.Background())
+	ctx := box.Context(context.Background(), include.InboundRegistry(), include.OutboundRegistry(),
+		include.EndpointRegistry(), coreruntime.WrapDNSTransportRegistry(include.DNSTransportRegistry()),
+		include.ServiceRegistry(), include.CertificateProviderRegistry())
 	opts, err := singjson.UnmarshalExtendedContext[option.Options](ctx, raw)
 	if err != nil {
 		t.Fatalf("sing-box failed to parse IPv4-adapted DNS config: %v\n%s", err, string(raw))

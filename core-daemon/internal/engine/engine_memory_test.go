@@ -107,7 +107,7 @@ func TestMacTrackerShutdownRejectsLateSessions(t *testing.T) {
 		t.Fatal("normal close-all blocked the next connection")
 	}
 	eng := New(t.TempDir(), t.TempDir())
-	eng.tracker = tr
+	eng.tracker.Store(tr)
 	if err := eng.Stop(); err != nil {
 		t.Fatal(err)
 	}

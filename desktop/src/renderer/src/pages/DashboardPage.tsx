@@ -1,6 +1,6 @@
 import { MacLocalPortPanel, MacPortDialog } from '@/components/MacLocalPort'
 import { defaultMixedPort, isMacDesktop, macEdition } from '@/utils/identity'
-import { macText, macNetworkError, macPowerState, macProxyWarning, modeRequest, isCurrentRequest, type MacMode } from '@/utils/macAccess'
+import { macText, macActiveModes, macNetworkError, macPowerState, macProxyWarning, modeRequest, isCurrentRequest, type MacMode } from '@/utils/macAccess'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { CountryFlagSvg } from '@/components/CountryFlagSvg'
 import {
@@ -187,9 +187,11 @@ export const DashboardPage: React.FC = () => {
   const dotColor = offline || warning || isTransitioning ? 'var(--hb-amber)' : isRunning ? 'var(--hb-primary)' : 'var(--hb-text-faint)'
 
   // The running bit and an exit IP alone cannot confirm a system-wide route.
+  const active = macActiveModes(status)
   const releaseStatus = macEdition === 'release' && isRunning
-    ? status.tunActive ? t('TUN 已启用', 'TUN 已啟用', 'TUN active')
-      : status.systemProxyActive ? t('系统代理已启用', '系統代理已啟用', 'System Proxy active')
+    ? active.proxyActive && active.tunActive ? `${strings.systemProxy} + TUN`
+      : active.tunActive ? t('TUN 已启用', 'TUN 已啟用', 'TUN active')
+      : active.proxyActive ? t('系统代理已启用', '系統代理已啟用', 'System Proxy active')
       : t('本地核心运行中', '本機核心執行中', 'Local core running')
     : null
   const statusText = offline ? offlineLabel : networkAction === 'stop' || isStopping ? strings.statusDisconnecting
@@ -247,7 +249,7 @@ export const DashboardPage: React.FC = () => {
   const recoveryKey = [connectionEpoch, status?.serverInstanceId, status?.connectedSinceMs, status?.statusRevision,
     recoveryError].join('/')
   const recoveryLabel = t('关闭系统代理恢复提示', '關閉系統代理復原提示', 'Dismiss proxy recovery warning')
-  const modeBlocked = isMacDesktop && (isTransitioning || switching)
+  const modeBlocked = isMacDesktop && (isTransitioning || switching || !!status?.coreCleanupPending)
   const rendered = { settings, status, privilege, connectionEpoch, macCommandId, coreDisconnected: !status }
   const proxyRequest = modeRequest(rendered, 'systemProxy')
   const tunRequest = modeRequest(rendered, 'tun')
@@ -259,21 +261,31 @@ export const DashboardPage: React.FC = () => {
       toast(t('连接状态已改变，请重新选择。', '連線狀態已變更，請重新選擇。', 'The connection changed. Choose the mode again.'), 'error')
       return
     }
-    if (enable && request.recovery) return
+    if (request.recovery && (enable || mode !== 'systemProxy')) return
+    const selected = mode === 'tun' ? request.tunActive : request.proxyActive
+    const retryStop = !enable && mode === 'systemProxy' && !!warning
+    if (!retryStop && enable === selected) return
+    if (enable && !request.proxyAvailable) return
     if (enable && !request.ready) return openTunPrompt(mode)
-    if (enable === Boolean(mode === 'tun' ? request.tun : request.proxy)) return
-    const patch = enable
-      ? { systemProxyEnabled: mode === 'systemProxy', tunEnabled: mode === 'tun' }
-      : mode === 'tun' ? { tunEnabled: false } : { systemProxyEnabled: false }
     applying.current = true
     setSwitching(true)
     try {
-      const restart = request.running && (mode === 'tun' || request.tun)
+      // Use the same guarded Start/Stop as the power button. A recovery
+      // retry must always stop, even if the listener has already exited.
+      // Turning off a legacy TUN-only session must not silently acquire
+      // System Proxy. Only keep an already active, authorized proxy.
+      const disconnect = !enable && (mode === 'systemProxy' || !request.ready || !request.proxyActive)
+      if (!request.running || disconnect) {
+        await toggleCore({ ...rendered, macMode: enable ? mode : undefined })
+        return
+      }
+      const tunEnabled = mode === 'tun' ? enable : request.tunActive
+      const restart = mode === 'tun' || request.tunActive
       if (restart && stats.activeConnections > 0) {
         toast(t('切换 TUN 需要重连，已有连接可能中断。', '切換 TUN 需要重新連線，現有連線可能中斷。',
           'Switching TUN requires a restart. Active connections may close.'), 'info')
       }
-      await updateSettings(patch, restart)
+      await updateSettings({ systemProxyEnabled: true, tunEnabled }, restart)
     } finally {
       applying.current = false
       setSwitching(false)
@@ -322,29 +334,30 @@ export const DashboardPage: React.FC = () => {
     }
   }
 
-  const proxyEnabled = caps.systemProxy && Boolean(settings?.systemProxyEnabled)
-  const tunEnabled = caps.tun && Boolean(settings?.tunEnabled)
-  const tunActive = isRunning && tunEnabled && (!isMacDesktop || Boolean(status?.tunActive))
+  const proxyRequested = caps.systemProxy && Boolean(settings?.systemProxyEnabled)
+  const tunRequested = caps.tun && Boolean(settings?.tunEnabled)
+  const proxyEnabled = isMacDesktop ? caps.systemProxy && active.proxyActive : proxyRequested
+  const tunEnabled = isMacDesktop ? caps.tun && active.tunActive : tunRequested
+  const tunActive = isRunning && tunEnabled
   const needsAuth = isMacDesktop ? Boolean(tunRequest && !tunRequest.ready) : Boolean(privilege && !privilege.tunReady)
   const proxyNeedsService = Boolean(proxyRequest && !proxyRequest.ready)
-  const armedLabel = isMacDesktop ? t('连接时启用', '連線時啟用', 'On next connection') : strings.winBridgeStandbyTag
   const serviceBadge = privilege?.message === 'mac_network_update_required'
     ? t('需更新授权', '需更新授權', 'Reauthorize')
     : privilege?.platform === 'darwin' && !privilege.serviceInstalled
       ? t('需授权', '需授權', 'Not authorized') : t('检查权限', '檢查權限', 'Check permissions')
   const tunNotice = isMacDesktop && !tunActive
     ? needsAuth ? serviceBadge
-      : tunEnabled ? (isRunning ? strings.proxyFailedTag : armedLabel) : undefined
+      : tunRequested && isRunning ? strings.proxyFailedTag : undefined
     : undefined
-  const effectiveCheck = macEdition !== undefined ? resolveMacSystemProxyCheck(status, proxyEnabled) : proxyCheck
+  const effectiveCheck = macEdition !== undefined ? resolveMacSystemProxyCheck(status, proxyRequested || proxyEnabled) : proxyCheck
   const proxyNotice = recovery ? t('待恢复', '待復原', 'Recovery pending')
     : proxyNeedsService && !status?.systemProxyActive ? serviceBadge
-    : proxyEnabled && isRunning ? systemProxyBadge(strings, status?.systemProxyWaiting, effectiveCheck) : undefined
+    : (proxyRequested || proxyEnabled) && isRunning ? systemProxyBadge(strings, status?.systemProxyWaiting, effectiveCheck) : undefined
   const proxyFailed = proxyNotice && !recovery && !status?.systemProxyWaiting && effectiveCheck === 'FAILED'
   const proxyTile: Pick<DesktopIntakeItem, 'active' | 'armed' | 'badge' | 'badgeColor' | 'statusTone'> = {
     active: isRunning && proxyEnabled && !proxyNotice,
     armed: !isRunning && proxyEnabled && !warning,
-    badge: proxyNotice || (!isRunning && proxyEnabled ? armedLabel : undefined),
+    badge: proxyNotice || (!isRunning && proxyEnabled ? strings.winBridgeStandbyTag : undefined),
     badgeColor: proxyNotice ? (proxyFailed ? 'var(--hb-red)' : 'var(--hb-amber)') : undefined,
     statusTone: proxyNotice ? (proxyFailed ? 'danger' : 'warning') : 'normal'
   }
@@ -378,8 +391,7 @@ export const DashboardPage: React.FC = () => {
   const activeIntakeLabels = useMemo(() => {
     const parts: string[] = []
     if (proxyEnabled) {
-      const badge = proxyNotice || (isMacDesktop && !isRunning ? armedLabel : undefined)
-      parts.push(badge ? `${strings.systemProxy} (${badge})` : strings.systemProxy)
+      parts.push(proxyNotice ? `${strings.systemProxy} (${proxyNotice})` : strings.systemProxy)
     }
     if (isWindows && settings?.winBridgeEnabled && !settings?.tunEnabled && settings?.outboundMode !== 'DIRECT') {
       if (winBridgeActuallyActive) {
@@ -397,7 +409,6 @@ export const DashboardPage: React.FC = () => {
     proxyNotice,
     tunEnabled,
     tunNotice,
-    armedLabel,
     settings?.winBridgeEnabled,
     settings?.tunEnabled,
     settings?.outboundMode,
@@ -413,10 +424,10 @@ export const DashboardPage: React.FC = () => {
     ? Number.isInteger(status.mixedPort) && status.mixedPort >= 1024 && status.mixedPort <= 65535
       ? `:${status.mixedPort}` : '--'
     : `:${settings?.mixedPort || defaultMixedPort}`
-  const nextIntake = offline ? unknownMode : proxyEnabled ? strings.systemProxy : tunEnabled ? 'TUN' : t('仅本地端口', '僅本機連接埠', 'Local port only')
-  const preview = macEdition === 'release' && status?.state === 'STOPPED' && !warning
-    ? t('下次连接 · ', '下次連線 · ', 'Next connection · ') + nextIntake : ''
+  const preview = macEdition === 'release' && caps.systemProxy && status?.state === 'STOPPED' && !warning && !networkAction
+    ? t('点击连接启用系统代理', '按下連線啟用系統代理', 'Connect starts System Proxy') : ''
   const intakeSummary = offline ? unknownMode : warning ? warning.label : preview ? preview
+    : macEdition === 'release' && !isRunning ? statusText
     : (caps.systemProxy || caps.tun || caps.winBridge) && activeIntakeLabels.length > 0
       ? activeIntakeLabels.join(' + ')
       : t('仅本地', '僅本機', 'Local') + ' ' + localPortText
@@ -449,14 +460,13 @@ export const DashboardPage: React.FC = () => {
       title: strings.systemProxy,
       ...proxyTile,
       checked: proxyEnabled && !warning,
-      action: warning && proxyEnabled ? (
+      action: warning && (recovery || proxyRequested) ? (
         <PrismPillButton size="sm" disabled={modeBlocked}
-          onClick={status?.macStopDeferred ? toggle : () => void handleToggleSysProxy(false)}>
-          {status?.macStopDeferred ? warning.retry
-            : recovery ? t('重试关闭', '重試關閉', 'Retry turning off') : t('关闭', '關閉', 'Turn off')}
+          onClick={() => void handleToggleSysProxy(false)}>
+          {warning.retry || strings.tapToDisconnect}
         </PrismPillButton>
       ) : undefined,
-      disabled: modeBlocked || (recovery && !proxyEnabled),
+      disabled: modeBlocked || recovery,
       onLabelClick: !recovery && proxyNeedsService ? () => openTunPrompt('systemProxy') : undefined,
       onChange: (v) => void handleToggleSysProxy(v)
     },
@@ -501,12 +511,12 @@ export const DashboardPage: React.FC = () => {
       active: tunActive,
       armed: !isRunning && tunEnabled,
       checked: tunEnabled,
-      disabled: modeBlocked || !!status?.macStopDeferred || (recovery && !tunEnabled),
-      statusTone: tunNotice && isRunning && tunEnabled ? 'warning' : undefined,
+      disabled: modeBlocked || recovery || (isMacDesktop && !caps.systemProxy && !tunEnabled),
+      statusTone: tunNotice && isRunning && tunRequested ? 'warning' : undefined,
       badge: isMacDesktop ? tunNotice || (tunActive ? tunPerAppBadge : undefined)
         : needsAuth ? strings.tunNeedAuthTag
           : tunPerAppBadge || (!isRunning && tunEnabled ? strings.winBridgeStandbyTag : undefined),
-      badgeColor: needsAuth || (tunNotice && isRunning && tunEnabled) ? 'var(--hb-amber)'
+      badgeColor: needsAuth || (tunNotice && isRunning && tunRequested) ? 'var(--hb-amber)'
         : tunActive ? 'var(--hb-primary)' : undefined,
       onLabelClick: isMacDesktop && !recovery && needsAuth ? () => openTunPrompt('tun')
         : caps.perApp && !recovery ? () => openSubPage('app_proxy') : undefined,
@@ -694,7 +704,7 @@ export const DashboardPage: React.FC = () => {
                 </div>
                 <div className="mt-1.5 pl-6 flex items-center gap-2 min-w-0">
                   {macEdition === 'release' ? (
-                    <TinyTagPill text={warning ? warning.label : preview || (isRunning ? modeLabel : nextIntake)} />
+                    <TinyTagPill text={warning ? warning.label : preview || (offline ? unknownMode : modeLabel)} />
                   ) : isDirectMode ? (
                     <TinyTagPill text={modeLabel} />
                   ) : isRunning ? (

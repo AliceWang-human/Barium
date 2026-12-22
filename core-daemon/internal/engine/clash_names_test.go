@@ -143,19 +143,19 @@ func TestClashNameRoundTrip(t *testing.T) {
 		t.Fatal("missing selector")
 	}
 	track := func() *trackedConnection {
-		return engine.tracker.buildEntry(
+		return engine.tracker.Load().buildEntry(
 			adapter.InboundContext{Network: "tcp"}, nil, selector,
 			&atomic.Int64{}, &atomic.Int64{}, nil,
 		)
 	}
 	first := track()
-	defer engine.tracker.removeEntry(first)
+	defer engine.tracker.Load().removeEntry(first)
 	request("PUT", "/proxies/Main", `{"name":"东京 / 01 (2)"}`, 204)
 	if groups := engine.OutboundGroups(); len(groups) != 1 || groups[0].Resolved != "node_2" {
 		t.Fatalf("selection did not reach the original outbound: %+v", groups)
 	}
 	second := track()
-	defer engine.tracker.removeEntry(second)
+	defer engine.tracker.Load().removeEntry(second)
 	request("PUT", "/proxies/Main", `{"name":"node_1"}`, 204)
 
 	// Two connections from one app keep their original exit after a switch.

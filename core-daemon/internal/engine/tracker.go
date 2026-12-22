@@ -225,33 +225,25 @@ func (t *TrafficTracker) recordEntryDeltaLocked(entry *trackedConnection) {
 	}
 }
 
-func (t *TrafficTracker) DrainDomainTrafficDeltas() []model.DomainTrafficDelta {
+// DrainTrafficDeltas records every active connection's delta once and
+// returns both pending maps. Prefer this over calling DrainAppTrafficDeltas
+// and DrainDomainTrafficDeltas back to back: recordEntryDeltaLocked feeds
+// both maps from one drainedUp/drainedDown swap, so the second of the pair
+// always re-scanned all active connections only to find zero new deltas,
+// holding the tracker lock against connection setup/teardown under churn.
+// It also removes the fragile pairing requirement: draining only one of
+// the single-map variants lets the other pending map grow without bound.
+func (t *TrafficTracker) DrainTrafficDeltas() ([]model.AppTrafficDelta, []model.DomainTrafficDelta) {
 	t.mu.Lock()
+	defer t.mu.Unlock()
 	for _, entry := range t.active {
 		t.recordEntryDeltaLocked(entry)
 	}
-	if len(t.pendingDomain) == 0 {
-		t.mu.Unlock()
-		return nil
-	}
-	out := make([]model.DomainTrafficDelta, 0, len(t.pendingDomain))
-	for _, d := range t.pendingDomain {
-		if d.ProxyUp > 0 || d.ProxyDown > 0 || d.DirectUp > 0 || d.DirectDown > 0 {
-			out = append(out, *d)
-		}
-	}
-	t.pendingDomain = make(map[string]*model.DomainTrafficDelta)
-	t.mu.Unlock()
-	return out
+	return t.takePendingAppLocked(), t.takePendingDomainLocked()
 }
 
-func (t *TrafficTracker) DrainAppTrafficDeltas() []model.AppTrafficDelta {
-	t.mu.Lock()
-	for _, entry := range t.active {
-		t.recordEntryDeltaLocked(entry)
-	}
+func (t *TrafficTracker) takePendingAppLocked() []model.AppTrafficDelta {
 	if len(t.pendingApp) == 0 {
-		t.mu.Unlock()
 		return nil
 	}
 	out := make([]model.AppTrafficDelta, 0, len(t.pendingApp))
@@ -261,8 +253,43 @@ func (t *TrafficTracker) DrainAppTrafficDeltas() []model.AppTrafficDelta {
 		}
 	}
 	t.pendingApp = make(map[coreruntime.AppTrafficKey]*model.AppTrafficDelta)
-	t.mu.Unlock()
 	return out
+}
+
+func (t *TrafficTracker) takePendingDomainLocked() []model.DomainTrafficDelta {
+	if len(t.pendingDomain) == 0 {
+		return nil
+	}
+	out := make([]model.DomainTrafficDelta, 0, len(t.pendingDomain))
+	for _, d := range t.pendingDomain {
+		if d.ProxyUp > 0 || d.ProxyDown > 0 || d.DirectUp > 0 || d.DirectDown > 0 {
+			out = append(out, *d)
+		}
+	}
+	t.pendingDomain = make(map[string]*model.DomainTrafficDelta)
+	return out
+}
+
+// DrainDomainTrafficDeltas drains only the domain map. Callers that also
+// need app deltas must use DrainTrafficDeltas instead of pairing the two
+// single-map drains (see its comment).
+func (t *TrafficTracker) DrainDomainTrafficDeltas() []model.DomainTrafficDelta {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, entry := range t.active {
+		t.recordEntryDeltaLocked(entry)
+	}
+	return t.takePendingDomainLocked()
+}
+
+// DrainAppTrafficDeltas drains only the app map. See DrainTrafficDeltas.
+func (t *TrafficTracker) DrainAppTrafficDeltas() []model.AppTrafficDelta {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, entry := range t.active {
+		t.recordEntryDeltaLocked(entry)
+	}
+	return t.takePendingAppLocked()
 }
 
 func (t *TrafficTracker) removeEntry(entry *trackedConnection) {

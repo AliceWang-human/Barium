@@ -40,9 +40,9 @@ func TestTailscaleSingBoxEngineValidation(t *testing.T) {
 		rules := []model.RoutingRule{
 			{ID: 1, Name: "Via Tailscale", Enabled: true, DomainSuffixes: "corp.example", Outbound: "tailscale"},
 		}
-		raw, err := config.BuildRuntimeConfig(cfg, settings, rules, nil, "")
+		raw, err := buildSingleNodeRuntimeConfig(cfg, settings, rules, nil, "")
 		if err != nil {
-			t.Fatalf("BuildRuntimeConfig failed: %v", err)
+			t.Fatalf("buildSingleNodeRuntimeConfig failed: %v", err)
 		}
 		checkDesktopConfig(t, eng, raw, settings)
 		urlTestJSON, err := config.BuildBatchUrlTestConfig([]model.ProxyProfile{{ID: 1, Config: cfg}}, settings)
@@ -61,9 +61,9 @@ func TestTailscaleSingBoxEngineValidation(t *testing.T) {
 			Enabled:    true,
 			DetourMode: "PROXY",
 		}
-		raw, err := config.BuildRuntimeConfig(cfg, settings, nil, nil, "")
+		raw, err := buildSingleNodeRuntimeConfig(cfg, settings, nil, nil, "")
 		if err != nil {
-			t.Fatalf("BuildRuntimeConfig DIRECT failed: %v", err)
+			t.Fatalf("buildSingleNodeRuntimeConfig DIRECT failed: %v", err)
 		}
 		if err := eng.CheckConfig(raw); err != nil {
 			t.Fatalf("real sing-box CheckConfig rejected DIRECT Tailscale config: %v", err)

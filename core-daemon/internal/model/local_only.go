@@ -49,7 +49,8 @@ func DesktopNetwork() *MacNetwork {
 func IsMacRelease() bool { return runtime.GOOS == "darwin" && macBuild == MacRelease }
 
 func (p MacNetwork) Normalize(s *AppSettings) {
-	if s.SystemProxyEnabled && s.TunEnabled {
+	// Do not silently downgrade a saved combined takeover on a partial build.
+	if s.SystemProxyEnabled && s.TunEnabled && (!p.SystemProxy || !p.TUN) {
 		s.SystemProxyEnabled, s.TunEnabled = false, false
 	}
 	s.SystemProxyEnabled = s.SystemProxyEnabled && p.SystemProxy
@@ -66,8 +67,6 @@ func (p MacNetwork) Validate(s AppSettings) error {
 		return ErrLabSystemProxy
 	case s.TunEnabled && !p.TUN:
 		return ErrLabTUN
-	case s.SystemProxyEnabled && s.TunEnabled:
-		return ErrMacNetworkConflict
 	case s.WinBridgeEnabled || (s.PerAppEnabled && !p.PerApp):
 		return errors.New("mac_unsupported_mode: application routing is unavailable for this driver")
 	case s.AllowLan:
@@ -77,10 +76,9 @@ func (p MacNetwork) Validate(s AppSettings) error {
 }
 
 var (
-	ErrMacNetworkConflict = errors.New("mac_network_mode_conflict: select either System Proxy or TUN")
-	ErrLabSystemProxy     = errors.New("Barium Lab local-only mode does not support system proxy")
-	ErrLabTUN             = errors.New("Barium Lab local-only mode does not support TUN")
-	ErrLabLAN             = errors.New("Barium Lab local-only mode does not support LAN listeners")
+	ErrLabSystemProxy = errors.New("Barium Lab local-only mode does not support system proxy")
+	ErrLabTUN         = errors.New("Barium Lab local-only mode does not support TUN")
+	ErrLabLAN         = errors.New("Barium Lab local-only mode does not support LAN listeners")
 )
 
 func CheckLabController(c controller.Settings) error {

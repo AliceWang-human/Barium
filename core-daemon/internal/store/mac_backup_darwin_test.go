@@ -106,11 +106,12 @@ func TestMacBackupLegacyAndPortableRoundTrip(t *testing.T) {
 }
 
 func TestMacBackupPreservesCurrentDevice(t *testing.T) {
-	for _, mode := range []string{"off", "tun", "proxy"} {
+	for _, mode := range []string{"off", "tun", "proxy", "dual"} {
 		t.Run(mode, func(t *testing.T) {
 			s := openMacStore(t)
 			local, err := s.UpdateSettings(func(st *model.AppSettings) {
-				st.SystemProxyEnabled, st.TunEnabled = mode == "proxy", mode == "tun"
+				st.SystemProxyEnabled, st.TunEnabled = mode == "proxy" || mode == "dual", mode == "tun" || mode == "dual"
+				st.LowOverheadMode = true
 				st.MixedPort, st.TunMtu, st.TunStack, st.StrictRoute = 21901, 1730, "system", true
 				st.PerAppEntries = []model.PerAppEntry{{ExecPath: "/fake.app"}}
 				st.LaunchAtLogin, st.StartMinimized, st.AutoConnect = true, true, true
@@ -124,6 +125,7 @@ func TestMacBackupPreservesCurrentDevice(t *testing.T) {
 				t.Fatal(err)
 			}
 			legacy := strings.Replace(macV1Fixture, `"themeMode":"DARK"`, `"themeMode":"DARK","mixedPort":2080,
+				"lowOverheadMode":false,"campusBootstrapEnabled":true,
 				"allowLan":true,"systemProxyEnabled":true,"tunEnabled":true,"tunStack":"mixed","tunMtu":1400,"strictRoute":false,
 				"perAppEnabled":true,"perAppEntries":[{"execPath":"/other.app"}],"launchAtLogin":false,"autoConnect":false,
 				"startMinimized":false,"lightweightMode":"TRAY","lightweightDelaySec":1,"tailscale":{"authKey":"other"},
@@ -268,15 +270,18 @@ func TestMacCloudRestoreSelectionAndOwnership(t *testing.T) {
 			}
 			local, err := s.UpdateSettings(func(st *model.AppSettings) {
 				st.MixedPort = 21888
+				st.CampusBootstrapEnabled = true
 				st.WebdavPassword, st.SyncEncryptionPassword = "local-dav", "local-encryption"
-				st.TunEnabled = true
+				// Exercise both the legacy TUN-only and combined local modes.
+				st.SystemProxyEnabled, st.TunEnabled = scenario == "same endpoint", true
 				st.ActiveRoutingProfileID = "prior"
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
 			incoming := model.DefaultAppSettings()
-			incoming.SystemProxyEnabled = true
+			incoming.SystemProxyEnabled = !local.SystemProxyEnabled
+			incoming.LowOverheadMode = true
 			incoming.WebdavPassword = "foreign"
 			incoming.SyncLastAtMs, incoming.SyncLastDevice = 100, "remote"
 			incoming.ThemeMode = "LIGHT"
@@ -313,7 +318,8 @@ func TestMacCloudRestoreSelectionAndOwnership(t *testing.T) {
 				(wantID < 0 && len(got.LastProfileByGroup) != 0) {
 				t.Fatal("retained an unrelated local or remote endpoint selection")
 			}
-			if got.MixedPort != local.MixedPort || got.TunEnabled != local.TunEnabled || got.SystemProxyEnabled ||
+			if got.MixedPort != local.MixedPort || got.TunEnabled != local.TunEnabled || got.SystemProxyEnabled != local.SystemProxyEnabled ||
+				got.LowOverheadMode != local.LowOverheadMode || got.CampusBootstrapEnabled != local.CampusBootstrapEnabled ||
 				got.WebdavPassword != local.WebdavPassword || got.SyncEncryptionPassword != local.SyncEncryptionPassword ||
 				got.ThemeMode != "LIGHT" || got.SyncLastAtMs != 100 || got.SyncLastDevice != "remote" {
 				t.Fatal("cloud restore replaced local controls or lost portable fields")

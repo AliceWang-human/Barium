@@ -51,8 +51,40 @@ function sameMacSession(s: TraySnapshot, next: TraySnapshot | null) {
 function sameMacStartOptions(s: TraySnapshot, next: TraySnapshot | null) {
   return next && s.settings.systemProxyEnabled === next.settings.systemProxyEnabled &&
     s.settings.tunEnabled === next.settings.tunEnabled &&
+    s.status.macNetwork?.edition === next.status.macNetwork?.edition &&
+    s.status.macNetwork?.systemProxy === next.status.macNetwork?.systemProxy &&
+    s.status.macNetwork?.tun === next.status.macNetwork?.tun &&
     macNetworkAuthorized(s.privilege) === macNetworkAuthorized(next.privilege) &&
     s.settings.selectedProfileId === next.settings.selectedProfileId
+}
+
+// The core can change live modes without changing the listener or saved flags.
+function sameMacModeOptions(s: TraySnapshot, next: TraySnapshot | null) {
+  return next && sameMacSession(s, next) && sameMacStartOptions(s, next) &&
+    s.status.systemProxyActive === next.status.systemProxyActive &&
+    s.status.systemProxyWaiting === next.status.systemProxyWaiting &&
+    s.status.tunActive === next.status.tunActive &&
+    s.settings.tunStack === next.settings.tunStack && s.settings.tunMtu === next.settings.tunMtu
+}
+
+type MacModeKey = 'systemProxyEnabled' | 'tunEnabled'
+
+function macModeAction(s: TraySnapshot, key: MacModeKey): 'start' | 'stop' | 'mode' | null {
+  const caps = desktopNetwork(macEdition, s.status.macNetwork)
+  const { status } = s
+  if (!(key === 'tunEnabled' ? caps.tun : caps.systemProxy) ||
+      status.macStopDeferred || status.coreCleanupPending ||
+      (status.state !== 'RUNNING' && status.state !== 'STOPPED')) return null
+  // Even after a grant expires, a user can still disconnect or retry recovery.
+  if (key === 'systemProxyEnabled' && ((status.state === 'RUNNING' && status.systemProxyActive && !status.systemProxyWaiting) ||
+      (proxyWarning(s) && s.settings.systemProxyEnabled))) return 'stop'
+  if (status.proxyRecoveryPending) return null
+  const ready = macNetworkAuthorized(s.privilege)
+  // Turning off a legacy TUN-only session must not enable a new system proxy.
+  if (key === 'tunEnabled' && status.state === 'RUNNING' && status.tunActive &&
+      (!ready || !caps.systemProxy || !status.systemProxyActive || status.systemProxyWaiting)) return 'stop'
+  if (!caps.systemProxy || status.systemProxyWaiting || !ready) return null
+  return status.state === 'STOPPED' ? 'start' : 'mode'
 }
 
 function nativeLabels(snapshot: TraySnapshot | null) {
@@ -695,35 +727,32 @@ export class TrayController {
     return true
   }
 
-  private canToggleMacMode(s: Pick<StateSnapshot, 'settings' | 'status' | 'privilege'>, key: 'systemProxyEnabled' | 'tunEnabled'): boolean {
-    const caps = desktopNetwork(macEdition, s.status.macNetwork)
-    if (s.status.macStopDeferred) return false
-    if (!(key === 'tunEnabled' ? caps.tun : caps.systemProxy)) return false
-    if (!['RUNNING', 'STOPPED'].includes(s.status.state)) return false
-    if (s.settings[key]) return true
-    return !s.status.proxyRecoveryPending && macNetworkAuthorized(s.privilege)
-  }
-
-  private async changeMacMode(s: TraySnapshot, key: 'systemProxyEnabled' | 'tunEnabled'): Promise<void> {
-    if (this.macToggle || !this.canToggleMacMode(s, key) || !sameMacSession(s, this.lastSnapshot)) return
-    const operation = { kind: 'mode' } as const
+  private async changeMacMode(s: TraySnapshot, key: MacModeKey): Promise<void> {
+    const kind = macModeAction(s, key)
+    if (!kind || this.macToggle || !sameMacModeOptions(s, this.lastSnapshot)) return
+    const operation = { kind }
     this.macToggle = operation
     this.rebuildNativeMenu()
     const text = nativeLabels(s)
-    const enable = !s.settings[key]
     try {
-      if (enable && !labEndpoint(s)) return
+      if (kind !== 'stop' && !labEndpoint(s)) return
       // A menu can remain open across a port change or a core restart.
       const fresh = await this.core.call<StateSnapshot>('state/get')
-      if (!this.tray || this.macToggle !== operation || !this.updateState(fresh) || !this.canToggleMacMode(fresh, key) ||
-        !sameMacSession(s, this.lastSnapshot) ||
-        s.settings.systemProxyEnabled !== fresh.settings.systemProxyEnabled || s.settings.tunEnabled !== fresh.settings.tunEnabled) return
-      const fields = enable ? ['systemProxyEnabled', 'tunEnabled'] : [key]
-      const update = { systemProxyEnabled: enable && key === 'systemProxyEnabled', tunEnabled: enable && key === 'tunEnabled' }
-      const next = await this.core.call<StateSnapshot>('settings/update', {
-        fields, settings: enable ? update : { [key]: false },
-        reloadIfRunning: fields.includes('tunEnabled') && fresh.settings.tunEnabled !== update.tunEnabled
-      })
+      if (!this.tray || this.macToggle !== operation || !this.updateState(fresh) || !this.lastSnapshot ||
+          !sameMacModeOptions(s, this.lastSnapshot) || macModeAction(this.lastSnapshot, key) !== kind) return
+      let next: StateSnapshot
+      if (kind === 'stop') {
+        next = await this.core.call<StateSnapshot>('core/stop')
+      } else if (kind === 'start') {
+        next = await this.core.call<StateSnapshot>('core/start', { macMode: key === 'tunEnabled' ? 'tun' : 'systemProxy' })
+      } else {
+        // Enabling System Proxy in an existing TUN-only session preserves TUN.
+        const tunEnabled = key === 'tunEnabled' ? !fresh.status.tunActive : !!fresh.status.tunActive
+        next = await this.core.call<StateSnapshot>('settings/update', {
+          fields: ['systemProxyEnabled', 'tunEnabled'], settings: { systemProxyEnabled: true, tunEnabled },
+          reloadIfRunning: key === 'tunEnabled' || tunEnabled
+        })
+      }
       if (this.macToggle === operation && this.updateState(next)) this.getWindow()?.webContents.send('hacbox:coreEvent', { method: 'event/stateSync', params: next })
     } catch (error) {
       if (this.macToggle !== operation) return
@@ -734,10 +763,11 @@ export class TrayController {
       }
       if (proxyWarning(this.lastSnapshot) === 'recovery') return this.showMain()
       const reason = error instanceof Error ? error.message : String(error)
+      if (kind === 'start' && reason.includes('mac_start_cancelled')) return
       const detail = reason.includes('mac_proxy_conflict')
-        ? text('其他程序已启用系统代理。要保留现有连接，请关闭 Barium 的系统代理和 TUN 开关，仅使用本地端口。',
-            '其他程式已啟用系統代理。若要保留現有連線，請關閉 Barium 的系統代理和 TUN 開關，僅使用本機連接埠。',
-            'Another app has enabled a system proxy. Keep your current connection by turning off System Proxy and TUN in Barium and using the local port.')
+        ? text('其他程序已启用系统代理。请确认现有连接可以断开后再切换到 Barium。',
+            '其他程式已啟用系統代理。請確認現有連線可以中斷後再切換到 Barium。',
+            'Another app has enabled a system proxy. Switch to Barium only when you can disconnect the current proxy.')
         : reason.includes('mac_proxy_apply_failed')
           ? text('未能确认系统代理生效。', '無法確認系統代理生效。', 'Could not confirm that System Proxy took effect.')
           : text('请检查 macOS 网络设置后重试。', '請檢查 macOS 網路設定後再試。', 'Check macOS network settings and retry.')
@@ -754,7 +784,8 @@ export class TrayController {
   }
 
   private macPowerAction(s: TraySnapshot | null): 'start' | 'stop' | null {
-    if (!s || s.status.state === 'STOPPING' || this.macToggle?.kind === 'stop') return null
+    if (!s || s.status.state === 'STOPPING' || this.macToggle?.kind === 'stop' ||
+        (macEdition === 'release' && s.status.coreCleanupPending)) return null
     if (s.status.state === 'STARTING' || this.macToggle?.kind === 'start' ||
         s.status.state === 'RUNNING' || proxyWarning(s) === 'recovery') return 'stop'
     return !this.macToggle && s.status.state === 'STOPPED' ? 'start' : null
@@ -841,7 +872,9 @@ export class TrayController {
             const current = await ensureFreshSnapshot()
             if (this.macToggle !== operation || !sameMacSession(snap, current)) return
           }
-          const next = await this.core.call<StateSnapshot>(stop ? 'core/stop' : 'core/start')
+          const params = !stop && macEdition === 'release' && desktopNetwork(macEdition, snap.status.macNetwork).systemProxy
+            ? { macMode: 'systemProxy' } : undefined
+          const next = await this.core.call<StateSnapshot>(stop ? 'core/stop' : 'core/start', params)
           if (!isMacOS || this.macToggle === operation) pushState(next)
         } catch (error) {
           if (isMacOS) {
@@ -1001,7 +1034,10 @@ export class TrayController {
     const warning = proxyWarning(snap)
     const recovery = warning === 'recovery'
     const busy = transition || !!this.macToggle || !!snap?.status.macStopDeferred
-    const armed = isMacOS && snap?.status.state === 'STOPPED' && !warning
+    const proxyOn = isMacOS
+      ? Boolean(running && snap.status.systemProxyActive && !snap.status.systemProxyWaiting && !warning)
+      : Boolean(snap?.settings.systemProxyEnabled)
+    const tunOn = isMacOS ? Boolean(running && snap.status.tunActive) : Boolean(snap?.settings.tunEnabled)
     const needsGrant = isMacOS && !macNetworkAuthorized(snap?.privilege)
     const powerAction = this.macPowerAction(snap)
     const cancellingStart = isMacOS && (snap?.status.state === 'STARTING' || this.macToggle?.kind === 'start')
@@ -1033,14 +1069,12 @@ export class TrayController {
           : text('关闭系统代理', '關閉系統代理', 'Turn off System Proxy')
         : recovery
           ? text('系统代理（待恢复）', '系統代理（待復原）', 'System Proxy (Recovery pending)')
-          : needsGrant && (armed || !snap?.settings.systemProxyEnabled)
+          : needsGrant && !proxyOn
             ? text('系统代理（未授权）', '系統代理（未授權）', 'System Proxy (Not authorized)')
-          : armed && snap?.settings.systemProxyEnabled
-            ? text('系统代理（连接时启用）', '系統代理（連線時啟用）', 'System Proxy (On next connection)')
             : text('系统代理', '系統代理', 'System Proxy'),
       type: warning && snap?.settings.systemProxyEnabled ? 'normal' : 'checkbox',
-      enabled: !isMacOS || Boolean(snap && !busy && this.canToggleMacMode(snap, 'systemProxyEnabled')),
-      checked: !warning && Boolean(snap?.settings.systemProxyEnabled),
+      enabled: !isMacOS || Boolean(snap && !busy && macModeAction(snap, 'systemProxyEnabled')),
+      checked: proxyOn,
       click: () => {
         if (isMacOS) {
           if (this.macMenu === menu && snap && !busy) void this.changeMacMode(snap, 'systemProxyEnabled')
@@ -1050,14 +1084,12 @@ export class TrayController {
       }
     })
     if (caps.tun) systemItems.push({
-      label: needsGrant && (armed || !snap?.settings.tunEnabled)
+      label: needsGrant && !tunOn
         ? text('TUN 模式（未授权）', 'TUN 模式（未授權）', 'TUN Mode (Not authorized)')
-        : armed && snap?.settings.tunEnabled
-        ? text('TUN 模式（连接时启用）', 'TUN 模式（連線時啟用）', 'TUN Mode (On next connection)')
         : text('TUN 模式', 'TUN 模式', 'TUN Mode'),
       type: 'checkbox',
-      enabled: !isMacOS || Boolean(snap && !busy && this.canToggleMacMode(snap, 'tunEnabled')),
-      checked: Boolean(snap?.settings.tunEnabled),
+      enabled: !isMacOS || Boolean(snap && !busy && macModeAction(snap, 'tunEnabled')),
+      checked: tunOn,
       click: () => {
         if (isMacOS) {
           if (this.macMenu === menu && snap && !busy) void this.changeMacMode(snap, 'tunEnabled')

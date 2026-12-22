@@ -17,9 +17,9 @@
 
 **Barium** is a Mac proxy client powered by [sing-box](https://github.com/SagerNet/sing-box). It began as a fork of [HacBox v0.2.9.1](https://github.com/hacrubin/HacBox) and is maintained independently for Macs with Apple silicon running macOS 13 or later.
 
-Import a subscription, switch nodes from the menu bar, and check your exit IP and live traffic on the dashboard. You can route your browser through a proxy while keeping video calls on a direct connection. If you only need a proxy for Git or a terminal session, use the local port and leave your Mac’s system proxy settings alone.
+Import a subscription, switch nodes from the menu bar, and check your exit IP and live traffic on the dashboard. Barium supports System Proxy and per-app routing for TUN traffic. For a local proxy just for Git or a terminal session, use the separate Barium Lab build.
 
-**[Download](https://github.com/AliceWang-human/Barium/releases/latest)** · [Install](docs/guide.en.md) · [Releases](https://github.com/AliceWang-human/Barium/releases) · [Build from source](desktop/README.en.md)
+**[Download](https://github.com/AliceWang-human/Barium/releases/latest)** · [v1.0.6 release notes](docs/releases/v1.0.6.md#english) · [Install](docs/guide.en.md) · [Releases](https://github.com/AliceWang-human/Barium/releases) · [Build from source](desktop/README.en.md)
 
 Starting with [v1.0.4](docs/releases/v1.0.4.md#english), open **Tools → Barium** to read release notes, download updates, and install them when you're ready. If you're on an earlier version, install this release manually once.
 
@@ -34,15 +34,18 @@ Starting with [v1.0.4](docs/releases/v1.0.4.md#english), open **Tools → Barium
 
 With the main window hidden, you can connect, disconnect, pick a node, or switch between Rule, Global, and Direct. The dashboard offers four layouts in light and dark mode. Choose from Classic Cards, Landmark, Focus Prism, and Minimal List.
 
-### Choose which apps use the proxy
+### Connect and disconnect
+
+These controls apply to the stable release of **Barium v1.0.6**. Both switches are off while disconnected. The first connection requires administrator approval.
 
 | Use case | How to connect |
 | --- | --- |
-| Browsers and other apps that follow macOS proxy settings | Turn on **System Proxy**. |
-| Include or exclude specific apps | Turn on **TUN Mode** and set up your list in **TUN Per-App**. |
-| A terminal, editor, or package manager | Leave both switches off, connect, and use the local **HTTP or SOCKS5** port. |
+| Apps that follow macOS proxy settings | Click **Connect** or turn on **System Proxy**. Each manual connection using **Connect** starts with System Proxy alone. |
+| Capture TUN traffic as well | Turn on **TUN Mode**. This also enables System Proxy. Turning off TUN leaves System Proxy on. |
+| Disconnect | Click **Disconnect** or turn off **System Proxy**. Once disconnected, both switches are off and the local port closes. |
+| A terminal or development tool | While connected, copy the HTTP or SOCKS5 address from the menu bar. For a local listener only, use [Barium Lab](desktop/README.en.md). |
 
-System Proxy and TUN are mutually exclusive. Turning both off keeps the local port available. To close the listener, click **Disconnect** on the dashboard.
+The list in **Tools → TUN Per-App** applies only to traffic entering through TUN. Requests sent through System Proxy or a manually configured HTTP or SOCKS5 address follow the current outbound mode and routing rules.
 
 ## Nodes and subscriptions
 

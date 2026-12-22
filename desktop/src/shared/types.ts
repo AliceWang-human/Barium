@@ -338,6 +338,8 @@ export interface AppSettings {
   tunMtu: number
   tunStack: 'gvisor' | 'system' | 'mixed'
   sniffEnabled: boolean
+  lowOverheadMode: boolean
+  campusBootstrapEnabled: boolean
   resolveDestination: boolean
   bypassLan: boolean
   bypassLanInCore: boolean
@@ -530,6 +532,8 @@ export function desktopNetwork(macEdition: string | undefined, core?: CoreStatus
 export interface CoreStatus {
   macNetwork?: { edition: string; systemProxy: boolean; tun: boolean; perApp?: boolean }
   proxyRecoveryPending?: boolean
+  /** An old engine still owns resources after its lifecycle deadline. */
+  coreCleanupPending?: boolean
   /** The user requested a full stop. Recovery must finish that same stop. */
   macStopDeferred?: boolean
   state: CoreState
@@ -912,10 +916,10 @@ export function macNetworkAuthorized(privilege?: PrivilegeStatus | null): boolea
 }
 
 export function macGrantNeeded(edition: string | undefined, settings: AppSettings | null,
-  status: CoreStatus | null, privilege: PrivilegeStatus | null): 'systemProxy' | 'tun' | null {
-  if (edition !== 'release' || macNetworkAuthorized(privilege)) return null
-  const mode = settings?.tunEnabled ? 'tun' : settings?.systemProxyEnabled ? 'systemProxy' : null
-  return mode && desktopNetwork(edition, status?.macNetwork)[mode] ? mode : null
+  status: CoreStatus | null, privilege: PrivilegeStatus | null,
+  mode: 'systemProxy' | 'tun' = 'systemProxy'): 'systemProxy' | 'tun' | null {
+  if (edition !== 'release' || !settings || macNetworkAuthorized(privilege)) return null
+  return desktopNetwork(edition, status?.macNetwork)[mode] ? mode : null
 }
 
 export interface StateSnapshot {

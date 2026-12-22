@@ -63,7 +63,7 @@ func TestDoHFallback(t *testing.T) {
 				}
 				return
 			case "all-failed":
-				if err == nil || err.Error() != "all subscription DoH resolvers failed" {
+				if err == nil || err.Error() != "all DNS fallback resolvers failed" {
 					t.Fatalf("expected sanitized failure, got %v", err)
 				}
 				return
@@ -96,7 +96,9 @@ func TestDoHFallbackLateFailure(t *testing.T) {
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			case <-time.After(100 * time.Millisecond):
-				return new(mDNS.Msg).SetReply(query), nil
+				r := new(mDNS.Msg).SetReply(query)
+				r.Answer = append(r.Answer, &mDNS.A{Hdr: mDNS.RR_Header{Name: query.Question[0].Name, Rrtype: mDNS.TypeA, Class: mDNS.ClassINET, Ttl: 60}, A: []byte{192, 0, 2, 1}})
+				return r, nil
 			}
 		}}
 		third := testDoHMember{exchange: func(_ context.Context, query *mDNS.Msg) (*mDNS.Msg, error) {
@@ -109,4 +111,37 @@ func TestDoHFallbackLateFailure(t *testing.T) {
 			t.Fatalf("late primary failure skipped the second resolver's grace period: %v", err)
 		}
 	})
+}
+
+func TestDoHFallbackEmptyA(t *testing.T) {
+	// Primary returns filtered empty NOERROR for A; backup has real answer.
+	primary := testDoHMember{exchange: func(_ context.Context, q *mDNS.Msg) (*mDNS.Msg, error) {
+		return new(mDNS.Msg).SetReply(q), nil
+	}}
+	backup := testDoHMember{exchange: func(_ context.Context, q *mDNS.Msg) (*mDNS.Msg, error) {
+		r := new(mDNS.Msg).SetReply(q)
+		r.Answer = append(r.Answer, &mDNS.A{Hdr: mDNS.RR_Header{Name: q.Question[0].Name, Rrtype: mDNS.TypeA, Class: mDNS.ClassINET, Ttl: 60}, A: []byte{192, 0, 2, 1}})
+		return r, nil
+	}}
+	g := dohFallback{members: []adapter.DNSTransport{primary, backup}}
+	reply, err := g.Exchange(context.Background(), new(mDNS.Msg).SetQuestion("node.example.", mDNS.TypeA))
+	if err != nil || len(reply.Answer) != 1 {
+		t.Fatalf("empty A must fall through to backup: %v %v", err, reply)
+	}
+	// All empty: return empty NOERROR, not error.
+	g2 := dohFallback{members: []adapter.DNSTransport{primary, primary}}
+	reply, err = g2.Exchange(context.Background(), new(mDNS.Msg).SetQuestion("node.example.", mDNS.TypeA))
+	if err != nil || reply.Rcode != mDNS.RcodeSuccess || len(reply.Answer) != 0 {
+		t.Fatalf("all-empty must return empty NOERROR: %v %v", err, reply)
+	}
+	// AAAA empty is normal: accepted immediately, backup not called.
+	var calls atomic.Int32
+	counting := testDoHMember{exchange: func(_ context.Context, q *mDNS.Msg) (*mDNS.Msg, error) {
+		calls.Add(1)
+		return new(mDNS.Msg).SetReply(q), nil
+	}}
+	g3 := dohFallback{members: []adapter.DNSTransport{primary, counting}}
+	if _, err := g3.Exchange(context.Background(), new(mDNS.Msg).SetQuestion("node.example.", mDNS.TypeAAAA)); err != nil || calls.Load() != 0 {
+		t.Fatalf("AAAA empty must not trigger fallback: %v calls=%d", err, calls.Load())
+	}
 }

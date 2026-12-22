@@ -21,11 +21,13 @@ If macOS reports that the app is damaged, contains malware, or will damage your 
 
 ## Your first connection
 
-> **Already using another proxy?** Keep that connection running. Before you connect in Barium, turn off both **System Proxy** and **TUN Mode** in Barium. Use its local port only, and make sure the two clients listen on different ports.
+The stable release of **Barium v1.0.6** requires macOS network permissions to connect. The separate Barium Lab build listens on a local port only.
+
+> **Need to keep your current VPN or proxy running?** Avoid clicking **Connect** or turning on either switch in Barium. For a local listener only, use [Barium Lab](../desktop/README.en.md) and make sure the two clients listen on different ports.
 
 1. Open **Profiles → Add Profile** and paste your subscription URL. For node links, Clash YAML, or sing-box JSON, choose **Paste Text**.
 2. Select a node in **Proxies**. Click **Test All** to compare latency across the group.
-3. On the **Dashboard**, choose how apps connect, then click **Connect**. Local port mode needs no administrator approval.
+3. On the **Dashboard**, click **Connect** to start System Proxy. Follow the permission prompt on first use. If the dashboard still shows **Disconnected** after approval, click **Connect** again.
 
 ### Network permissions
 
@@ -33,31 +35,38 @@ The first time you use System Proxy or TUN, approve the request from a Mac admin
 
 **Authorized** means System Proxy and TUN are available. The helper starts on demand and exits after restoring your settings on disconnect. To migrate from the old background service, disconnect Barium and choose **Reauthorize**. This also removes the old startup job.
 
-## Choose which apps use Barium
+## Connect and disconnect
 
-| Apps | Dashboard settings |
+The switches on the dashboard and in the menu bar show the current connection. Both are off while disconnected. Auto-connect is off by default on a fresh install.
+
+| Action | Result |
 | --- | --- |
-| Apps that follow macOS proxy settings | Turn on **System Proxy**. |
-| Apps you want to include or exclude individually | Turn on **TUN Mode** and set up the list in **Tools → TUN Per-App**. |
-| Just a terminal or an app you configure manually | Leave both switches off and connect. In the menu bar, choose **Copy HTTP Address** or **Copy SOCKS5 Address**. Enter the address in the app. The default is `127.0.0.1:17891`. |
+| Click **Connect** or turn on **System Proxy** while disconnected | System Proxy starts with TUN off, even if you used TUN last time. |
+| Turn on **TUN Mode** | Both System Proxy and TUN turn on. You can do this even while disconnected. |
+| Turn off TUN while both switches are on | System Proxy stays on. |
+| Click **Disconnect** or turn off **System Proxy** | Both switches turn off and the local port closes. |
 
-System Proxy and TUN are mutually exclusive. While disconnected, the switches set your preference for the next connection. Turning both off while connected leaves the local port open. Click **Disconnect** to stop listening on that port. Switching TUN on or off can interrupt downloads and calls.
+Switching TUN on or off can interrupt downloads and calls. If you see **Proxy recovery pending**, retry stopping or restoring the proxy and wait for the warning to clear before switching clients.
 
-On a fresh install of [v1.0.0](https://github.com/AliceWang-human/Barium/releases/tag/v1.0.0), both switches are off. A new v1.0.1 profile starts with System Proxy selected and auto-connect off. Upgrades preserve your connection settings and any dashboard layout you've chosen. To change the layout, open **Home Style** at the top right of the Dashboard.
+To change the layout, open **Home Style** at the top right of the Dashboard. All layouts use the same connection controls.
 
-### Route just your browser through the proxy
+### Route TUN traffic by app
 
-Open **Tools → TUN Per-App** and turn on **Enable TUN Per-App**. Choose **Proxy Selected** and select your browser. To keep a video calling app on a direct connection instead, choose **Bypass Selected** and select that app. Check that **TUN Mode** is on in the Dashboard.
+Turn on **TUN Mode**, then open **Tools → TUN Per-App**, enable per-app routing, and select your apps. With **Proxy Selected**, unselected apps connect directly and selected apps follow the outbound mode and routing rules. With **Bypass Selected**, selected apps connect directly. An empty list leaves routing unchanged.
+
+**The list applies only to traffic entering through TUN.** Requests sent through System Proxy or a manually configured HTTP or SOCKS5 address follow the usual routing rules. For example, a calling app in **Bypass Selected** can still send requests through System Proxy.
 
 **Rule**, **Global**, and **Direct** control how Barium routes traffic it receives. Global only applies to traffic that reaches Barium. Direct bypasses the per-app list. To see a connection's destination and which rule matched, open **Tools → Connections**.
 
-### Set up a proxy for developer tools
+### Use the local port and developer tools
 
-Connect with both switches off. In **Tools → Developer Tools**, click **Link** for Git, npm / pnpm, pip, or Cargo. Linking changes the tool's user-wide configuration. The setting persists after Barium quits. Click **Unlink** before you stop using the proxy so the tool won't try to reach a closed port.
+While connected, choose **Copy HTTP Address** or **Copy SOCKS5 Address** in the menu bar and enter the address in the app. Barium defaults to `127.0.0.1:17891`. For a local listener only, use Barium Lab, which defaults to `127.0.0.1:17890`. Lab has its own data directory and requires no system network permissions. If you changed the port, use the address shown in the menu bar.
+
+In **Tools → Developer Tools**, click **Link** for Git, npm / pnpm, pip, or Cargo. Linking changes the tool's user-wide configuration. The setting persists after the app quits. Click **Unlink** before you stop using the proxy so the tool won't try to reach a closed port.
 
 ## Updates and privacy
 
-Barium checks for stable releases by default. Turn this off in **Tools → Settings → Automatic Update Checks**, or check manually under **Tools → Barium**.
+Barium checks for stable releases by default. Turn this off in **Tools → Settings → Automatic Update Checks**, or check manually under **Tools → Barium**. See the [v1.0.6 release notes](releases/v1.0.6.md#english) for details on this update.
 
 Starting with v1.0.4, choose **Download Update** in the prompt or on the update page. You can keep using your connection or cancel the download. Once verification finishes, disconnect Barium, choose **Install and Restart**, and confirm. Barium stays disconnected on this first restart. Your usual startup preferences apply on subsequent launches.
 

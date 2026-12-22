@@ -348,6 +348,11 @@ func BuildRuntimeConfigWithScopedTopology(
 	hostIPv6 := HasHostGlobalIPv6()
 	tunIPv6 := EffectiveTunIPv6(settings.Ipv6Mode, hostIPv6)
 	directIPv6 := EffectiveDirectIPv6(settings.Ipv6Mode, hostIPv6)
+	if directIPv6 && ipv6ProbeEnabled(settings) {
+		// Half-broken campus IPv6: global address present, v6 egress dead.
+		// Downgrade direct IPv6 only; TUN IPv6 (proxied) is retained.
+		directIPv6 = EffectiveDirectIPv6Probed(settings.Ipv6Mode, hostIPv6, ipv6Cache.lookup(hostIPv6Fingerprint()))
+	}
 	clientInbounds := runtimeClientInbounds(settings.TunEnabled)
 
 	root := map[string]any{
@@ -538,7 +543,12 @@ func BuildRuntimeConfigWithScopedTopology(
 			"action": "hijack-dns",
 		},
 	}
-	if settings.SniffEnabled || settings.EnableFakeDns {
+	// Sniff only when the user enabled it or FakeIP is actually in effect
+	// (TUN + non-DIRECT). The raw EnableFakeDns switch must not short-circuit
+	// SniffEnabled: in system-proxy mode FakeIP never runs, the CONNECT
+	// request already carries the domain, and sniffing only adds a first-
+	// packet peek to every connection.
+	if settings.SniffEnabled || useFakeIp {
 		routeRules = append(routeRules, map[string]any{"action": "sniff"})
 	}
 	routeRules = append(routeRules, map[string]any{
@@ -662,9 +672,20 @@ func BuildRuntimeConfigWithScopedTopology(
 		}
 		compiled.Warnings = append(compiled.Warnings, rsWarnings...)
 	}
+	// Keep application attribution for existing users. Opting out of optional
+	// lookups must never disable TUN ownership or a process routing rule.
+	needFindProcess := !settings.LowOverheadMode || settings.TunEnabled
+	if !needFindProcess {
+		for _, rule := range enabledRules {
+			if hasProcessMatcher(rule) {
+				needFindProcess = true
+				break
+			}
+		}
+	}
 	routeObj := map[string]any{
 		"auto_detect_interface":   true,
-		"find_process":            true,
+		"find_process":            needFindProcess,
 		"default_domain_resolver": defaultResolver,
 		"final":                   finalOutbound,
 		"rules":                   routeRules,
@@ -689,6 +710,7 @@ func BuildRuntimeConfigWithScopedTopology(
 	}
 
 	root["route"] = routeObj
+	applyCampusBootstrap(root, settings, profiles)
 	raw, err := json.MarshalIndent(root, "", "  ")
 	if err != nil {
 		return nil, err
@@ -892,6 +914,7 @@ func BuildBatchUrlTestConfigWithTopologyDetailed(
 	if len(endpoints) > 0 {
 		root["endpoints"] = endpoints
 	}
+	applyCampusBootstrap(root, settings, allProfiles)
 	raw, err := json.Marshal(root)
 	if err != nil {
 		return "", compileErrors, err

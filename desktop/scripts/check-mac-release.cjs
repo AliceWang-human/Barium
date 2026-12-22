@@ -72,7 +72,7 @@ try {
   // request must not arm a future launch, even if the mode is saved to disk.
   request({ systemProxyEnabled: true }, /mac_network_service_required/)
   assert.equal(request(), false)
-  request({ systemProxyEnabled: true, tunEnabled: true }, /mac_network_mode_conflict/)
+  request({ systemProxyEnabled: true, tunEnabled: true }, /mac_network_service_required/)
   request({ systemProxyEnabled: false, tunEnabled: true }, /mac_tun_authorization_required/)
   request({ allowLan: true }, /LAN/)
   assert.equal(request(), false)
@@ -109,7 +109,7 @@ try {
     assert.equal(fs.readFileSync(path.join(support, name, 'hacbox-state.json'), 'utf8'), name)
     assert.deepEqual(fs.readdirSync(path.join(support, name)), ['hacbox-state.json'])
   }
-  console.log('PASS release identity, independent directories, stopped mode persistence, conflict and authorization checks')
+  console.log('PASS release identity, independent directories, stopped mode persistence, combined mode and authorization checks')
 } finally {
   fs.rmSync(home, { recursive: true, force: true })
 }

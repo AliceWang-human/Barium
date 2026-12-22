@@ -6,6 +6,7 @@ import (
 	"golang.org/x/sys/unix"
 	"net"
 	"os"
+	"slices"
 	"testing"
 	"time"
 )
@@ -154,6 +155,142 @@ func TestMacProxyObservedDisconnect(t *testing.T) {
 	}
 	if e := ClearProxy(); e != ErrUnavailable || !proxy.pending {
 		t.Fatal("lost write acknowledged without confirmation")
+	}
+}
+
+type tunnelReply struct {
+	op     string
+	result error
+}
+
+// The peer only has the anonymous socket. Any second connection, command
+// out of order or callback blocked on the command mutex must fail the test.
+func scriptedTunnel(t *testing.T, script ...tunnelReply) (*Tunnel, <-chan error) {
+	t.Helper()
+	a, b := pair(t)
+	session := &Tunnel{c: a}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer b.Close()
+		for _, step := range append([]tunnelReply{{"start", nil}}, script...) {
+			r, err := Receive(b, false)
+			if err != nil || r.Op != step.op {
+				t.Errorf("expected %s, received %s (%v)", step.op, r.Op, err)
+				return
+			}
+			if r.Op == "tun-proxy" && (r.Port != 17891 || !slices.Equal(r.Bypass, []string{"localhost"})) {
+				t.Error("missing tunnel proxy settings")
+			}
+			if step.result == ErrLost {
+				return // close before acknowledgement
+			}
+			if step.result == os.ErrDeadlineExceeded {
+				// Expire the in-flight read without a 15-second sleep.
+				if err := a.SetReadDeadline(time.Now()); err != nil {
+					t.Error(err)
+				}
+				if _, err := Receive(b, false); err == nil {
+					t.Error("timed-out socket was reused")
+				}
+				return
+			}
+			if err := Reply(b, step.result, -1); err != nil {
+				t.Errorf("reply to %s: %v", r.Op, err)
+				return
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		b.Close()
+		<-done
+		session.Close()
+		proxy.Lock()
+		defer proxy.Unlock()
+		if proxy.tun != nil || proxy.conn != nil {
+			t.Error("closed TUN retained control socket")
+		}
+		proxy.pending = false
+	})
+	lost := make(chan error, 1)
+	if err := session.Start(func() { lost <- session.Close() }); err != nil {
+		t.Fatal(err)
+	}
+	return session, lost
+}
+
+func TestMacTunnelProxyCommands(t *testing.T) {
+	session, lost := scriptedTunnel(t,
+		tunnelReply{"tun-proxy", nil}, tunnelReply{"ping", nil}, tunnelReply{"ping", ErrPending},
+		tunnelReply{"unproxy", ErrPending}, tunnelReply{"unproxy", nil}, tunnelReply{"close", nil})
+	if ProxyAlive() {
+		t.Fatal("TUN reported proxy active before enable")
+	}
+	if err := SetProxy(17891, []string{"localhost"}); err != nil || !ProxyAlive() {
+		t.Fatal("proxy did not attach", err)
+	}
+	if probeLease() != nil || probeLease() != ErrPending {
+		t.Fatal("proxy health did not reflect external handoff")
+	}
+	if ClearProxy() != ErrPending || !ProxyAlive() || ClearProxy() != nil || ProxyAlive() {
+		t.Fatal("failed restore discarded lease or successful retry did not detach")
+	}
+	if ClearProxy() != nil || session.Close() != nil || session.Close() != nil {
+		t.Fatal("non-idempotent teardown")
+	}
+	select {
+	case <-lost:
+		t.Fatal("normal teardown invoked loss callback")
+	default:
+	}
+}
+
+func TestMacTunnelProxyRollback(t *testing.T) {
+	session, _ := scriptedTunnel(t, tunnelReply{"tun-proxy", ErrConflict}, tunnelReply{"unproxy", nil}, tunnelReply{"close", nil})
+	if SetProxy(17891, []string{"localhost"}) != ErrConflict || ClearProxy() != nil || session.Close() != nil {
+		t.Fatal("failed enable did not roll back on the same session")
+	}
+}
+
+func TestMacTunnelProxyLostAck(t *testing.T) {
+	for _, failure := range []error{ErrLost, os.ErrDeadlineExceeded} {
+		t.Run(failure.Error(), func(t *testing.T) {
+			_, lost := scriptedTunnel(t, tunnelReply{"tun-proxy", nil}, tunnelReply{"unproxy", failure})
+			if SetProxy(17891, []string{"localhost"}) != nil || ClearProxy() != ErrLost {
+				t.Fatal("unconfirmed cleanup acknowledged")
+			}
+			select {
+			case err := <-lost:
+				if err != ErrLost || ProxyAlive() || probeLease() != ErrPending {
+					t.Fatal("missing recovery after helper loss", err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("loss callback blocked on teardown")
+			}
+		})
+	}
+}
+
+func TestMacTunnelProxyParallelStop(t *testing.T) {
+	session, _ := scriptedTunnel(t, tunnelReply{"tun-proxy", nil}, tunnelReply{"unproxy", nil}, tunnelReply{"close", nil})
+	if err := SetProxy(17891, []string{"localhost"}); err != nil {
+		t.Fatal(err)
+	}
+	const workers = 8
+	results := make(chan error, workers)
+	for range workers {
+		go func() {
+			if err := ClearProxy(); err != nil {
+				results <- err
+				return
+			}
+			results <- session.Close()
+		}()
+	}
+	for range workers {
+		if err := <-results; err != nil {
+			t.Error(err)
+		}
 	}
 }
 

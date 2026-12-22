@@ -42,6 +42,9 @@ export const SettingsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
   const settings = useAppStore((s) => s.settings)
   const meta = useAppStore((s) => s.meta)
   const status = useAppStore((s) => isMacDesktop && s.coreDisconnected ? null : s.status)
+  const networkBusy = useAppStore((s) => !!s.macNetworkAction || s.macServiceAction === 'revoke' ||
+    s.coreDisconnected || !!s.status?.coreCleanupPending || !!s.status?.macStopDeferred ||
+    s.status?.state === 'STARTING' || s.status?.state === 'STOPPING')
   const caps = desktopNetwork(macEdition, status?.macNetwork)
   const privilege = useAppStore((s) => s.privilege)
   const updateState = useAppStore((s) => s.updateState)
@@ -556,6 +559,23 @@ export const SettingsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
             onChange={(v) => void updateSettings({ sniffEnabled: v }, true)}
           />
           <PrismHairlineDivider startIndent={52} />
+          {isMacDesktop && (
+            <>
+              <PrismSwitchRow
+                glyph="Speed"
+                title={t('低开销模式', '低負擔模式', 'Low overhead mode')}
+                checked={!!settings.lowOverheadMode}
+                disabled={networkBusy}
+                onChange={(v) => void updateSettings({ lowOverheadMode: v }, true)}
+              />
+              <p className="pl-[52px] pr-4 pb-3 text-[12px] leading-normal" style={{ color: 'var(--hb-text-muted)' }}>
+                {t('关闭 TUN 且没有应用分流规则时，跳过应用识别以降低开销。连接列表和流量统计可能缺少应用信息。',
+                  '關閉 TUN 且沒有應用程式分流規則時，會略過應用程式辨識以降低負擔。連線清單與流量統計可能缺少應用程式資訊。',
+                  'Skips app identification when TUN is off and no app routing rules apply. Connections and traffic statistics may omit app details.')}
+              </p>
+              <PrismHairlineDivider startIndent={52} />
+            </>
+          )}
           <PrismSwitchRow
             glyph="Route"
             title={strings.bypassLanLabel}
@@ -653,6 +673,28 @@ export const SettingsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
             }
           />
           <PrismHairlineDivider startIndent={52} />
+          {isMacDesktop && (
+            <>
+              <PrismSwitchRow
+                glyph="Cloud"
+                title={t('校园网兼容模式', '校園網路相容模式', 'Campus network compatibility')}
+                checked={!!settings.campusBootstrapEnabled}
+                disabled={networkBusy}
+                onChange={(v) => void updateSettings({ campusBootstrapEnabled: v }, true)}
+              />
+              <p className="pl-[52px] pr-4 pb-3 text-[12px] leading-normal" style={{ color: 'var(--hb-text-muted)' }}>
+                {t('默认加密 DNS 失败时，仅通过明文 UDP 向 119.29.29.29 查询代理节点域名。沿途网络可看到节点域名。普通网站不使用此备用解析。',
+                  '預設加密 DNS 失敗時，僅透過明文 UDP 向 119.29.29.29 查詢代理節點網域名稱。沿途網路可看到節點網域名稱。一般網站不使用此備用解析。',
+                  'If default encrypted DNS fails, only proxy node names are sent to 119.29.29.29 over unencrypted UDP. Networks on the path can see these names. Websites do not use this fallback.')}
+              </p>
+              <p className="pl-[52px] pr-4 pb-3 text-[12px] leading-normal" style={{ color: 'var(--hb-text-muted)' }}>
+                {t('IPv6 设为「启用」时，启动代理可能会向三个公共 IP 探测 TCP 443 端口。若 IPv6 不通而 IPv4 可用，直连将暂用 IPv4。',
+                  'IPv6 設為「啟用」時，啟動代理可能會向三個公用 IP 探測 TCP 443 連接埠。若 IPv6 不通而 IPv4 可用，直連將暫用 IPv4。',
+                  'When IPv6 is set to Enable, starting the proxy may test three public IPs on TCP port 443. Direct connections temporarily use IPv4 if only IPv4 works.')}
+              </p>
+              <PrismHairlineDivider startIndent={52} />
+            </>
+          )}
           <PrismSettingRow
             glyph="Speed"
             title={strings.urlTestUrlLabel}

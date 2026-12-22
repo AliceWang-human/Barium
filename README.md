@@ -17,9 +17,9 @@
 
 **Barium** 是 [HacBox v0.2.9.1](https://github.com/hacrubin/HacBox) 的独立 macOS 分支，使用 [sing-box](https://github.com/SagerNet/sing-box) 管理代理连接和路由。当前版本适用于搭载 Apple 芯片、运行 macOS 13 或更高版本的 Mac。
 
-导入订阅后，你可以在菜单栏切换节点，在仪表盘查看出口 IP 和实时速率。用 TUN 分应用，可以让浏览器走代理、视频会议保持直连。只想给终端或 Git 用时，选择本地端口即可，无需改动系统代理设置。
+导入订阅后，你可以在菜单栏切换节点，在仪表盘查看出口 IP 和实时速率。Barium 支持系统代理和 TUN 分应用。如果只想给终端或 Git 提供本地代理，可以使用独立的 Barium Lab。
 
-**[下载 Mac 版](https://github.com/AliceWang-human/Barium/releases/latest)** · [安装指南](docs/guide.md) · [版本记录](https://github.com/AliceWang-human/Barium/releases) · [源码构建](desktop/README.md)
+**[下载 Mac 版](https://github.com/AliceWang-human/Barium/releases/latest)** · [v1.0.6 更新日志](docs/releases/v1.0.6.md) · [安装指南](docs/guide.md) · [版本记录](https://github.com/AliceWang-human/Barium/releases) · [源码构建](desktop/README.md)
 
 从 [v1.0.4](docs/releases/v1.0.4.md) 起，在「工具 → Barium」里就能阅读更新日志、下载新版并确认安装。使用更早版本的用户需要先手动安装一次。
 
@@ -34,15 +34,18 @@
 
 主窗口收起后，仍能在菜单栏连接、断开、选择节点，或在「规则」「全局」「直连」之间切换。仪表盘提供经典卡片、地标全景、沉浸聚光和极简列表四种布局，浅色和深色外观都可用。
 
-### 决定哪些应用走代理
+### 连接与断开
+
+以下操作适用于 **Barium v1.0.6 正式版**。未连接时，系统代理和 TUN 两个开关都关闭。首次接管网络需要管理员授权。
 
 | 使用场景 | 接入方式 |
 | --- | --- |
-| 遵循 macOS 代理设置的应用 | 开启 **系统代理**。 |
-| 只代理或绕过指定应用 | 开启 **TUN 模式**，在「TUN 分应用」设置名单。 |
-| 只给终端、编辑器或包管理器使用 | 关闭两个开关后连接，使用本地 **HTTP / SOCKS5** 端口。 |
+| 让遵循 macOS 代理设置的应用使用 Barium | 点击「连接」或打开「系统代理」。每次手动点击「连接」都从系统代理开始。 |
+| 同时接收 TUN 流量 | 开启「TUN 模式」，系统代理也会开启。关闭 TUN 后，系统代理保持开启。 |
+| 断开连接 | 点击「断开」或关闭「系统代理」。断开成功后，两个开关都关闭，本地端口停止监听。 |
+| 给终端或开发工具指定代理 | 连接后从菜单栏复制 HTTP 或 SOCKS5 地址。只需本地端口时，请使用 [Barium Lab](desktop/README.md)。 |
 
-系统代理和 TUN 互斥。两个开关都关闭时，本地端口仍然可用。需要停止监听时，点击仪表盘的「断开」。
+「工具 → TUN 分应用」的名单只作用于通过 TUN 进入的流量。应用通过系统代理或手动指定的 HTTP / SOCKS5 地址发出的请求，仍按当前出站模式和路由规则处理。
 
 ## 节点与订阅
 

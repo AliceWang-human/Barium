@@ -495,6 +495,10 @@ export const PerAppScopeView: React.FC<{ scope: PerAppScope; embedded?: boolean 
             </div>
             {isMac && (
               <p className="mt-2 text-[12px] leading-relaxed" style={{ color: 'var(--hb-text-muted)' }}>
+                {t('名单只影响经 TUN 接入的流量。遵循 macOS 代理设置的应用仍可通过系统代理连接。',
+                  '名單只影響經 TUN 接入的流量。遵循 macOS 代理設定的應用程式仍可透過系統代理連線。',
+                  'Lists apply only to TUN traffic. Apps that follow macOS proxy settings can still use System Proxy.')}
+                {' '}
                 {!settings?.perAppEnabled
                   ? t('可先编辑名单。启用分应用并连接 TUN 后生效。', '可先編輯名單。啟用分應用並連線 TUN 後生效。',
                       'You can edit these lists now. To apply them, enable per-app routing and connect with TUN.')

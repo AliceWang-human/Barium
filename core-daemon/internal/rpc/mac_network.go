@@ -2,6 +2,7 @@ package rpc
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -160,6 +161,55 @@ func (s *Server) finishMacStop() error {
 	return s.stopEngine()
 }
 
+// New Mac clients send the intended takeover with Start. A missing mode
+// keeps the saved configuration for legacy clients and crash recovery.
+func macStartMode(params json.RawMessage) (string, error) {
+	if runtime.GOOS != "darwin" || len(params) == 0 {
+		return "", nil
+	}
+	var req struct {
+		Mode json.RawMessage `json:"macMode"`
+	}
+	if err := json.Unmarshal(params, &req); err != nil {
+		return "", err
+	}
+	if req.Mode == nil {
+		return "", nil
+	}
+	var mode string
+	if !model.IsMacRelease() || json.Unmarshal(req.Mode, &mode) != nil || (mode != "systemProxy" && mode != "tun") {
+		return "", errors.New("mac_network_mode_invalid")
+	}
+	return mode, nil
+}
+
+// Called with settingsMu and opMu held. Never persist a denied request, and
+// restore only the two edited fields if binding or starting the engine fails.
+func (s *Server) prepareMacStartLocked(mode string) (func() error, error) {
+	prev := s.store.Settings()
+	next := prev
+	next.SystemProxyEnabled, next.TunEnabled = true, mode == "tun"
+	if err := s.authorizeMacMode(next); err != nil {
+		return nil, err
+	}
+	if err := validateMacPerAppChange(prev, next); err != nil {
+		return nil, err
+	}
+	if prev.SystemProxyEnabled && prev.TunEnabled == next.TunEnabled {
+		return nil, nil
+	}
+	save := func(target model.AppSettings) error {
+		_, err := s.store.UpdateSettings(func(st *model.AppSettings) {
+			st.SystemProxyEnabled, st.TunEnabled = target.SystemProxyEnabled, target.TunEnabled
+		})
+		return err
+	}
+	if err := save(next); err != nil {
+		return nil, err
+	}
+	return func() error { return save(prev) }, nil
+}
+
 // Called only after authentication. Capture the generation before handing
 // concurrent RPCs to the scheduler, including background sessions.
 func (s *Server) streamDispatch(req Request) func() (any, error) {
@@ -172,7 +222,7 @@ func (s *Server) streamDispatch(req Request) func() (any, error) {
 				if alreadyStopping {
 					return nil, errMacStartCancelled
 				}
-				if err := s.startCoreAt(epoch); err != nil {
+				if err := s.startCoreAt(epoch, req.Params); err != nil {
 					return nil, err
 				}
 				return s.stateSnapshot(), nil
@@ -231,14 +281,15 @@ func (s *Server) authorizeMacMode(next model.AppSettings) error {
 	if (next.SystemProxyEnabled || next.TunEnabled) && s.proxyRecoveryPending.Load() {
 		return errMacProxyPending
 	}
-	if next.SystemProxyEnabled && s.sysProxy == nil {
+	checkProxy := next.SystemProxyEnabled && s.sysProxy == nil
+	if checkProxy || next.TunEnabled {
 		status := elevate.Status(s.execPath)
 		if !status.TunReady {
-			return errors.New(status.Message)
+			if checkProxy {
+				return errors.New(status.Message)
+			}
+			return errMacTunPermission
 		}
-	}
-	if next.TunEnabled && !elevate.Status(s.execPath).TunReady {
-		return errMacTunPermission
 	}
 	return nil
 }
@@ -264,6 +315,11 @@ func (s *Server) enableProxy(source *store.Store, settings model.AppSettings, cf
 		return err
 	}
 	err := s.sysProxyOps().enable("127.0.0.1", settings.MixedPort, s.effectiveSysProxyBypassDomainsFromStore(source, settings), s.userSID)
+	if err == nil && model.IsMacRelease() && settings.TunEnabled && !s.engine.ManagedTunActive() {
+		// The tunnel could have died between engine startup and proxy apply.
+		// Return through the caller's normal restore-before-close path.
+		err = errors.New("mac_network_disconnected")
+	}
 	if err != nil && model.IsMacRelease() && s.dataDir != "" {
 		s.proxyRecoveryPending.Store(inspectPreviousProxy(s.dataDir))
 	}
@@ -324,6 +380,5 @@ func (s *Server) commitLastRemovalLocked(commit func() error) error {
 		}
 		return err
 	}
-	s.stopRunningCoreOnlyLocked()
-	return nil
+	return s.stopRunningCoreOnlyLocked()
 }

@@ -27,7 +27,7 @@ func TestMacReleaseDefaultsAndPersistence(t *testing.T) {
 			t.Fatal(err)
 		}
 		got := loaded.Settings()
-		if got.SystemProxyEnabled != (flags[0] && !flags[1]) || got.TunEnabled != (flags[1] && !flags[0]) {
+		if got.SystemProxyEnabled != flags[0] || got.TunEnabled != flags[1] {
 			t.Fatalf("mode %v not normalized", flags)
 		}
 	}

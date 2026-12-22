@@ -28,6 +28,7 @@ func WrapDNSTransportRegistry(registry *dns.TransportRegistry) *dns.TransportReg
 	}
 	dns.RegisterTransport[option.RemoteHTTPSDNSServerOptions](registry, C.DNSTypeHTTPS, newQueryAwareHTTPS)
 	dns.RegisterTransport(registry, dohFallbackType, newDoHFallback)
+	dns.RegisterTransport(registry, nodeBootstrapType, newNodeBootstrap)
 	registerQueryAwareHTTP3(registry)
 	return registry
 }

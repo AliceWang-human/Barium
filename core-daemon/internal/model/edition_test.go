@@ -22,7 +22,9 @@ func TestMacLabEditionMatrix(t *testing.T) {
 			if apps.PerAppEnabled != wantTun || len(apps.PerAppEntries) != 1 || apps.TunEnabled || apps.SystemProxyEnabled {
 				t.Fatalf("app rules changed a network mode or lost saved selections: %+v", p)
 			}
-			if s.SystemProxyEnabled || s.TunEnabled || s.AllowLan || p.Validate(s) != nil {
+			dual := wantProxy && wantTun
+			if (p.Validate(AppSettings{SystemProxyEnabled: true, TunEnabled: true}) == nil) != dual ||
+				s.SystemProxyEnabled != dual || s.TunEnabled != dual || s.AllowLan || p.Validate(s) != nil {
 				t.Fatalf("edition=%q drivers=%+v policy=%+v", edition, drivers, p)
 			}
 			if (p.Validate(AppSettings{SystemProxyEnabled: true}) == nil) != wantProxy ||
@@ -36,9 +38,6 @@ func TestMacLabEditionMatrix(t *testing.T) {
 		p := DesktopNetwork()
 		if p == nil || p.Edition != macBuild || p.SystemProxy != IsMacRelease() || p.TUN != IsMacRelease() {
 			t.Fatalf("unexpected build policy: %+v", p)
-		}
-		if IsMacRelease() && !errors.Is(p.Validate(AppSettings{SystemProxyEnabled: true, TunEnabled: true}), ErrMacNetworkConflict) {
-			t.Fatal("accepted conflicting modes")
 		}
 	} else if DesktopNetwork() != nil {
 		t.Fatal("Mac policy leaked onto a different platform")

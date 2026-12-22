@@ -331,6 +331,8 @@ type AppSettings struct {
 	TunMtu                  int             `json:"tunMtu"`
 	TunStack                string          `json:"tunStack"` // gvisor | system | mixed
 	SniffEnabled            bool            `json:"sniffEnabled" mac:"portable"`
+	LowOverheadMode         bool            `json:"lowOverheadMode"`
+	CampusBootstrapEnabled  bool            `json:"campusBootstrapEnabled"`
 	ResolveDestination      bool            `json:"resolveDestination" mac:"portable"`
 	BypassLan               bool            `json:"bypassLan" mac:"portable"`
 	BypassLanInCore         bool            `json:"bypassLanInCore" mac:"portable"`
@@ -560,6 +562,7 @@ type CoreStatus struct {
 	MacNetwork           *MacNetwork    `json:"macNetwork,omitempty"`
 	ProxyRecoveryPending bool           `json:"proxyRecoveryPending,omitempty"`
 	MacStopDeferred      bool           `json:"macStopDeferred,omitempty"`
+	CoreCleanupPending   bool           `json:"coreCleanupPending"`
 	State                CoreState      `json:"state"`
 	StatusRevision       uint64         `json:"statusRevision"`
 	ServerInstanceId     string         `json:"serverInstanceId,omitempty"`

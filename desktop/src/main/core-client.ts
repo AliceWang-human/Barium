@@ -21,6 +21,12 @@ const MAC_EXIT_DRAIN_MS = 150
 // The helper exchange has a 15 s read deadline. Allow time for the reply,
 // then check the same transport once instead of leaving the UI waiting.
 const MAC_STOP_MS = 19_000
+export class RpcTimeoutError extends Error {}
+
+function cleanupPending(status: StateSnapshot['status']): boolean {
+  // A v1.0.5-compatible background core may only have the diagnostic.
+  return !!status.coreCleanupPending || !!status.lastError?.includes('core_restart_required')
+}
 const MAC_STATE_FAILURES = new Set([
   'mac_keychain_unavailable', 'mac_keychain_missing', 'mac_state_invalid', 'mac_state_busy', 'mac_state_write_failed'
 ])
@@ -355,7 +361,7 @@ export class CoreClient extends EventEmitter {
       this.resumeAfterUpgrade = false
       try {
         const snap = await this.sendRawCall<StateSnapshot>('state/get')
-        if (!this.shuttingDown && !this.staleServiceSkipped && !this.macEngineRequested && snap.status.state === 'STOPPED') {
+        if (!this.shuttingDown && !this.staleServiceSkipped && !this.macEngineRequested && snap.status.state === 'STOPPED' && !cleanupPending(snap.status)) {
           await this.sendRawCall('core/start')
         }
       } catch (err) {
@@ -850,7 +856,7 @@ export class CoreClient extends EventEmitter {
     this.installingHelper = true
     try {
       const snap = await this.sendRawCall<StateSnapshot>('state/get')
-      if (snap.status.state !== 'STOPPED' || snap.status.tunActive || snap.status.systemProxyActive) {
+      if (snap.status.state !== 'STOPPED' || cleanupPending(snap.status) || snap.status.tunActive || snap.status.systemProxyActive) {
         throw new Error('mac_network_busy')
       }
       if (this.helperCurrent() && macNetworkAuthorized(snap.privilege)) return snap.privilege
@@ -953,7 +959,8 @@ export class CoreClient extends EventEmitter {
       if (method === 'core/start' || method === 'core/restart' || method === 'settings/update') {
         if (this.installingHelper) throw new Error('mac_network_busy')
         if (!this.helperCurrent()) {
-          const change = params as { settings?: Partial<StateSnapshot['settings']>; fields?: string[] } | undefined
+          const change = params as { macMode?: string; settings?: Partial<StateSnapshot['settings']>; fields?: string[] } | undefined
+          if (method === 'core/start' && change?.macMode) throw new Error('mac_network_service_required')
           const target = method === 'settings/update' ? change?.settings
             : (await this.sendRawCall<StateSnapshot>('state/get')).settings
           const enabled = (key: 'systemProxyEnabled' | 'tunEnabled') => target?.[key] &&
@@ -978,13 +985,16 @@ export class CoreClient extends EventEmitter {
     try {
       return await this.sendRawCall<T>('core/stop', {}, timeoutMs)
     } catch (error) {
-      // Lost replies and late completion are not proof of a failed restore.
+      // Only a missing reply can be reconciled. An explicit remote failure
+      // must reach the caller even if a subsequent snapshot looks idle.
+      if (!(error instanceof RpcTimeoutError)) throw error
       // Never spawn another process or trust a replacement's idle snapshot.
       if ((child || socket) && child === this.child && socket === this.socket) {
         const state = await this.sendRawCall<StateSnapshot>('state/get', {}, 3000).catch(() => null)
         const st = state?.status
         if (st && st.state === 'STOPPED' && st.macNetwork?.edition === lab.edition &&
             !st.systemProxyActive && !st.tunActive && !st.proxyRecoveryPending &&
+            !cleanupPending(st) && !st.macStopDeferred && !st.systemProxyWaiting &&
             child === this.child && socket === this.socket) return state as T
       }
       throw error
@@ -1063,7 +1073,7 @@ export class CoreClient extends EventEmitter {
     return new Promise<T>((resolveCall, rejectCall) => {
       const timer = setTimeout(() => {
         this.pending.delete(id)
-        rejectCall(new Error(`RPC timeout (${method})`))
+        rejectCall(new RpcTimeoutError(`RPC timeout (${method})`))
       }, timeoutMs)
 
       this.pending.set(id, {
@@ -1180,7 +1190,7 @@ export class CoreClient extends EventEmitter {
     const status = snap?.status
     if (busy() || status?.state !== 'STOPPED' || status.macNetwork?.edition !== 'release' ||
         status.systemProxyActive !== false || status.tunActive !== false || status.proxyRecoveryPending ||
-        status.systemProxyWaiting || status.macStopDeferred) throw new Error('mac_update_busy')
+        status.systemProxyWaiting || status.macStopDeferred || cleanupPending(status)) throw new Error('mac_update_busy')
   }
 
   public async commitMacUpdate(replace: () => void): Promise<void> {

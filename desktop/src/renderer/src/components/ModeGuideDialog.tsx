@@ -182,9 +182,9 @@ function releaseGuide(isEn: boolean, isTw: boolean, caps: ReturnType<typeof desk
     badge: 'macOS',
     summary: t('让遵循 macOS 代理设置的应用通过本地端口连接。', '讓遵循 macOS 代理設定的應用程式透過本機連接埠連線。',
       'Routes apps that follow macOS proxy settings through the local port.'),
-    detail: t('关闭此开关会解除系统代理，保留本地端口。要停止本次连接，请点仪表盘的断开按钮。',
-      '關閉此開關會解除系統代理，保留本機連接埠。若要停止本次連線，請按儀表板的中斷連線按鈕。',
-      'Turning off this switch keeps the local port open. Use Disconnect on the dashboard to stop the session.')
+    detail: t('点击连接或打开系统代理即可连接。关闭系统代理或点击断开都会结束本次连接。',
+      '按下連線或開啟系統代理即可連線。關閉系統代理或按下中斷連線都會結束本次連線。',
+      'Click Connect or turn on System Proxy to connect. Turning off System Proxy ends the session, just like Disconnect.')
   })
   if (caps.tun) modes.push({
     glyph: 'Bolt', title: t('TUN 模式', 'TUN 模式', 'TUN Mode'),
@@ -192,20 +192,20 @@ function releaseGuide(isEn: boolean, isTw: boolean, caps: ReturnType<typeof desk
     summary: t('通过系统路由处理流量，适用于不读取代理设置的应用和 UDP 连接。',
       '透過系統路由處理流量，適用於不讀取代理設定的應用程式和 UDP 連線。',
       'Uses system routes for traffic such as UDP and apps that ignore proxy settings.'),
-    detail: t('TUN 会创建虚拟网卡并调整路由和 DNS，可能影响其他应用和 VPN。',
-      'TUN 會建立虛擬網路介面並調整路由和 DNS，可能影響其他應用程式和 VPN。',
-      'TUN creates a virtual interface and changes routes and DNS. Other apps and VPNs may be affected.')
+    detail: t('开启 TUN 时系统代理也会开启。关闭 TUN 会保留系统代理。TUN 会创建虚拟网卡并调整路由和 DNS，可能影响其他应用和 VPN。',
+      '開啟 TUN 時系統代理也會開啟。關閉 TUN 會保留系統代理。TUN 會建立虛擬網路介面並調整路由和 DNS，可能影響其他應用程式和 VPN。',
+      'Turning on TUN also enables System Proxy. Turning off TUN leaves System Proxy on. TUN creates a virtual interface and changes routes and DNS. Other apps and VPNs may be affected.')
   })
   return {
     modes,
     comboLabel: t('本地端口', '本機連接埠', 'Local port'),
-    comboBody: t('已有其他代理客户端运行时，请将两个开关都保持关闭，再点连接。在菜单栏复制 HTTP 或 SOCKS5 地址，粘贴到目标应用的代理设置中。',
-      '已有其他代理用戶端執行時，請將兩個開關都保持關閉，再按連線。在選單列複製 HTTP 或 SOCKS5 位址，貼到目標應用程式的代理設定中。',
-      'If another proxy app is running, leave both switches off before connecting. Copy an HTTP or SOCKS5 address from the menu bar into the target app’s proxy settings.'),
+    comboBody: t('连接后，可在菜单栏复制 HTTP 或 SOCKS5 地址，粘贴到目标应用的代理设置中。请避免与其他代理客户端同时接管网络。',
+      '連線後，可在選單列複製 HTTP 或 SOCKS5 位址，貼到目標應用程式的代理設定中。請避免與其他代理用戶端同時接管網路。',
+      'After connecting, copy the HTTP or SOCKS5 address from the menu bar into the target app’s proxy settings. Avoid having two proxy apps control the network at once.'),
     tipLabel: t('切换方式', '切換方式', 'Switching modes'),
-    tipBody: modes.length ? t('未连接时只保存选择。系统代理和 TUN 只能选一种。全局只影响进入 Barium 的流量。切换 TUN 或重载配置时，已有连接可能中断。',
-      '未連線時只儲存選擇。系統代理與 TUN 只能選一種。全域只影響進入 Barium 的流量。切換 TUN 或重新載入設定時，現有連線可能中斷。',
-      'While disconnected, your choice is saved for next time. Choose either System Proxy or TUN. Global applies only to traffic that reaches Barium. Switching TUN or reloading settings can interrupt open connections.')
+    tipBody: modes.length ? t('每次点击连接都默认使用系统代理。全局只影响进入 Barium 的流量。切换 TUN 或重载配置时，已有连接可能中断。',
+      '每次按下連線都預設使用系統代理。全域只影響進入 Barium 的流量。切換 TUN 或重新載入設定時，現有連線可能中斷。',
+      'Connect always starts System Proxy. Global applies only to traffic that reaches Barium. Switching TUN or reloading settings can interrupt open connections.')
       : t('当前仅支持本地端口。', '目前僅支援本機連接埠。', 'Only the local port is available.')
   }
 }

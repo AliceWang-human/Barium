@@ -47,9 +47,9 @@ export function macInstallError(message: string, language?: string): string {
   const t = macText(language)
   if (message.includes('mac_network_recovery_pending')) return macNetworkError('mac_network_recovery_pending', language)
   if (message.includes('mac_network_admin_required')) return t(
-    '当前账户不属于 Mac 管理员组。请使用管理员账户授权，或只使用本地端口。',
-    '目前帳號不屬於 Mac 管理員群組。請使用管理員帳號授權，或只使用本機連接埠。',
-    'Sign in with a Mac administrator account to grant access, or use the local port only.'
+    '当前账户不属于 Mac 管理员组。请使用管理员账户授权。',
+    '目前帳號不屬於 Mac 管理員群組。請使用管理員帳號授權。',
+    'Sign in with a Mac administrator account to grant access.'
   )
   if (message.includes('mac_network_install_location')) return t(
     '请将正式版 Barium 移到 /Applications/Barium.app，从该位置打开后再授权。',
@@ -70,6 +70,15 @@ export function macInstallError(message: string, language?: string): string {
 
 export function macNetworkError(message: string, language?: string): string {
   const t = macText(language)
+  if (isMacDesktop && /core_(?:stop_timeout|restart_required|cleanup_pending)/.test(message)) return t(
+    '核心仍在清理网络资源。请等待清理完成后再连接或更新。',
+    '核心仍在清理網路資源。請等待清理完成後再連線或更新。',
+    'The core is still releasing network resources. Wait for cleanup before connecting or updating.'
+  )
+  if (isMacDesktop && message.includes('core_start_timeout')) return t(
+    '核心启动超时，请在清理结束后重试。', '核心啟動逾時，請在清理結束後重試。',
+    'Core startup timed out. Retry after cleanup finishes.'
+  )
   const exit = isMacDesktop && message.match(/mac_core_exit \((code \d+|SIG[A-Z0-9]+|EOF)\)/)
   if (exit) {
     const status = exit[1]
@@ -94,9 +103,9 @@ export function macNetworkError(message: string, language?: string): string {
     'System proxy settings have not been restored. Check macOS proxy settings and retry.'
   )
   if (message.includes('mac_proxy_conflict')) return t(
-    '其他程序已启用系统代理。要保留现有连接，请关闭 Barium 的系统代理和 TUN 开关，仅使用本地端口。',
-    '其他程式已啟用系統代理。若要保留現有連線，請關閉 Barium 的系統代理和 TUN 開關，僅使用本機連接埠。',
-    'Another app has enabled a system proxy. Keep your current connection by turning off System Proxy and TUN in Barium and using the local port.'
+    '其他程序已启用系统代理。请在原代理停止使用后再连接 Barium。',
+    '其他程式已啟用系統代理。請在原代理停止使用後再連線 Barium。',
+    'Another app has enabled a system proxy. Connect Barium once the other proxy is no longer in use.'
   )
   if (message.includes('mac_network_install_') || message.includes('mac_network_busy')) return macInstallError(message, language)
   if (message.includes('mac_network_update_required')) return t(
@@ -105,9 +114,9 @@ export function macNetworkError(message: string, language?: string): string {
     'Reauthorize to update the network helper. It will start only when you use System Proxy or TUN.'
   )
   if (message.includes('mac_tun_authorization_required') || message.includes('mac_network_service_required')) return t(
-    '请在设置中授予网络权限。仅使用本地端口无需授权。',
-    '請在設定中授予網路權限。只用本機連接埠無須授權。',
-    'Grant network access in Settings. The local port works without authorization.'
+    '请在设置中授予网络权限后重试。',
+    '請在設定中授予網路權限後再試。',
+    'Grant network access in Settings and retry.'
   )
   if (message.includes('mac_tun_start_failed')) return t(
     '无法启动 TUN。请检查网络权限以及网卡、路由和 DNS 设置。',
@@ -125,8 +134,8 @@ export function macNetworkError(message: string, language?: string): string {
     'Network recovery is incomplete. Check macOS network settings before retrying.'
   )
   if (message.includes('mac_network_mode_conflict')) return t(
-    '系统代理和 TUN 只能启用一种。', '系統代理和 TUN 只能啟用一種。',
-    'Choose either System Proxy or TUN mode.'
+    '当前核心不支持此网络模式，请检查应用与核心版本。', '目前核心不支援此網路模式，請檢查應用程式與核心版本。',
+    'This core does not support the requested network mode. Check the app and core versions.'
   )
   if (message.includes('mac_proxy_recovery_pending')) return t(
     '系统代理恢复尚未完成，已保留恢复记录。请检查 macOS 网络代理设置后重试。',
@@ -189,13 +198,13 @@ export function macUpdateIdle({ status, coreDisconnected, macNetworkAction, macS
 }) {
   return !coreDisconnected && !macNetworkAction && !macServiceAction && status?.state === 'STOPPED' &&
     !status.systemProxyActive && !status.systemProxyWaiting && !status.tunActive &&
-    !status.proxyRecoveryPending && !status.macStopDeferred
+    !status.coreCleanupPending && !status.proxyRecoveryPending && !status.macStopDeferred
 }
 
 // A pending Start may still have a STOPPED snapshot. Its button must issue
 // Stop, never a second Start. A live mode change is also interruptible.
 export function macPowerState(status: CoreStatus | null, action: MacNetworkAction) {
-  const stopping = action === 'stop' || status?.state === 'STOPPING'
+  const stopping = !!status?.coreCleanupPending || action === 'stop' || status?.state === 'STOPPING'
   const cancel = isMacDesktop && !stopping && (action === 'start' || status?.state === 'STARTING')
   const disabled = !cancel && (stopping || status?.state === 'STARTING' ||
     (action === 'mode' && status?.state !== 'RUNNING'))
@@ -237,7 +246,7 @@ export function macServiceRecovering(privilege: PrivilegeStatus | null) {
 function macHelperIdle(status: CoreStatus | null, privilege: PrivilegeStatus | null, action: MacNetworkAction) {
   return macEdition === 'release' && status?.macNetwork?.edition === 'release' &&
     (status.state === 'STOPPED' || status.state === 'RUNNING') &&
-    !status.proxyRecoveryPending && !status.macStopDeferred && !status.systemProxyActive &&
+    !status.coreCleanupPending && !status.proxyRecoveryPending && !status.macStopDeferred && !status.systemProxyActive &&
     !status.systemProxyWaiting && !status.tunActive && !action && privilege?.platform === 'darwin' &&
     privilege.serviceRunning === false && !macServiceRecovering(privilege)
 }
@@ -257,9 +266,9 @@ export function macRevokeError(message: string, language?: string) {
     '網路輔助程式正在使用中。請先中斷 Barium，再撤銷權限。',
     'The network helper is in use. Disconnect Barium before revoking access.')
   if (message.includes('mac_network_revoked_preferences_failed')) return t(
-    '权限已撤销，但未能保存模式。请手动关闭 Barium 的系统代理和 TUN 开关。',
-    '權限已撤銷，但無法儲存模式。請手動關閉 Barium 的系統代理和 TUN 開關。',
-    'Access was revoked, but the mode could not be saved. Turn off System Proxy and TUN in Barium.')
+    '权限已撤销，但未能保存模式。请在重新连接前检查系统网络权限。',
+    '權限已撤銷，但無法儲存模式。請在重新連線前檢查系統網路權限。',
+    'Access was revoked, but the mode could not be saved. Check network permissions before reconnecting.')
   if (/mac_(?:network|proxy)_recovery_pending|mac_network_install_location/.test(message)) return macNetworkError(message, language)
   return t('未能确认权限已撤销。请检查网络权限后重试。', '無法確認權限已撤銷。請檢查網路權限後再試。',
     'Could not verify that access was revoked. Check network permissions and retry.')
@@ -274,14 +283,27 @@ interface AccessState {
   connectionEpoch: number
 }
 
+// Persisted settings describe a request. Only the running core can confirm
+// which of the two network paths is actually in use.
+export function macActiveModes(status: CoreStatus | null) {
+  const running = status?.state === 'RUNNING'
+  return {
+    proxyActive: running && !!status.systemProxyActive && !status.systemProxyWaiting,
+    tunActive: running && !!status.tunActive
+  }
+}
+
 // Bind each switch to the connection and mode it was rendered for.
 export function modeRequest(state: AccessState, mode: MacMode) {
   const { settings, status, privilege, coreDisconnected, connectionEpoch } = state
-  if (macEdition !== 'release' || !settings || !status || coreDisconnected ||
+  if (macEdition !== 'release' || !settings || !status || status.coreCleanupPending || coreDisconnected ||
     (status.state !== 'STOPPED' && status.state !== 'RUNNING') ||
     !desktopNetwork(macEdition, status.macNetwork)[mode]) return null
   return {
     mode,
+    ...macActiveModes(status),
+    proxyAvailable: status.macNetwork?.systemProxy,
+    proxyWaiting: !!status.systemProxyWaiting,
     macCommandId: state.macCommandId,
     ready: macNetworkAuthorized(privilege),
     recovery: Boolean(status.proxyRecoveryPending || status.macStopDeferred),

@@ -59,16 +59,16 @@ export const MacNetworkService: React.FC<{ dialog?: boolean }> = ({ dialog = fal
 
   // A connection prompt may request a grant, but never offer to remove one.
   if (dialog) {
-    const modes = [caps.systemProxy && t('系统代理', '系統代理', 'System Proxy'), caps.tun && 'TUN']
-      .filter(Boolean).join(t('或', '或', ' or '))
+    const modes = [caps.systemProxy && t('系统代理', '系統代理', 'System Proxy'), target === 'tun' && 'TUN']
+      .filter(Boolean).join(' + ')
     return (
       <PrismDialog open title={title} onClose={close} closeLabel={t('关闭', '關閉', 'Close')} widthClass="max-w-md">
         <div className="space-y-3" aria-busy={busy}>
           {badge}
           {canInstall && !updating && <p className="text-[13px] leading-relaxed">
-            {t(`首次使用${modes}时，需要管理员授权网络辅助程序。它仅在接管网络时启动，断开并恢复网络设置后退出。仅使用本地端口无需授权。`,
-              `首次使用${modes}時，需要管理員授權網路輔助程式。它只在接管網路時啟動，中斷連線並復原網路設定後結束。只用本機連接埠無須授權。`,
-              `Approve the macOS administrator prompt the first time you use ${modes}. The helper starts on demand and exits after restoring network settings on disconnect. The local port works without approval.`)}
+            {t(`首次使用${modes}时，需要管理员授权网络辅助程序。它仅在接管网络时启动，断开并恢复网络设置后退出。授权后请再次点击连接或相应开关。`,
+              `首次使用${modes}時，需要管理員授權網路輔助程式。它只在接管網路時啟動，中斷連線並復原網路設定後結束。授權後請再次按下連線或對應開關。`,
+              `Approve the macOS administrator prompt the first time you use ${modes}. The helper starts on demand and exits after restoring network settings on disconnect. After approval, press Connect or use the switch again.`)}
           </p>}
           {message}
           <div className="flex items-center justify-end gap-2">{check}{grant}</div>
