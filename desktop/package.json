@@ -1,8 +1,8 @@
 {
   "name": "barium-desktop",
   "productName": "Barium",
-  "version": "1.0.6",
-  "displayVersion": "1.0.6",
+  "version": "1.0.7",
+  "displayVersion": "1.0.7",
   "description": "Barium · Network proxy client for macOS",
   "author": "Barium contributors",
   "license": "GPL-3.0-or-later",

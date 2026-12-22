@@ -32,6 +32,8 @@ cases="$cases|"'^Test(FindProcess|SniffTrigger|DnsTimeout|DoHFallbackBatchIsolat
 # and the user's home (including a checkout under /Users) remain inaccessible.
 mkdir -p "$scratch/src"
 cp -R core-shared core-daemon app "$scratch/src/"
+mkdir -p "$scratch/src/scripts"
+cp scripts/with_clash_names.go "$scratch/src/scripts/"
 (
   cd "$scratch/src/core-shared"
   echo "=== shared subscription rules and controller ==="
@@ -46,6 +48,13 @@ cp -R core-shared core-daemon app "$scratch/src/"
   go test -mod=readonly -trimpath -timeout=60s -exec "$scratch/fence" -count=3 -shuffle=on -v \
     -tags mac_release,mac_network_helper ./cmd/boreal-network
   go vet -mod=readonly -tags mac_release,mac_network_helper ./cmd/boreal-network
+  # Test the same private Darwin dependency tree used by the app builder.
+  # The dispatcher fixture uses a local socketpair in place of an actual utun.
+  echo "=== macOS packaged TUN and rule-set lifecycles ==="
+  HACBOX_TARGET_OS=darwin go run ../scripts/with_clash_names.go go test \
+    -mod=readonly -trimpath -timeout=90s -exec "$scratch/fence" -count=3 -shuffle=on -v \
+    -tags "$tags,mac_release,barium_patched_tun" \
+    -run '^TestMac(TunDispatcher|RuleSetWatcher|QUICSendPolicy)' ./internal/engine ./cmd/hacbox-core
   for edition in release lab; do
     echo "=== $edition ==="
     tests=("${packages[@]}")

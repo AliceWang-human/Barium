@@ -19,7 +19,7 @@
 
 Import a subscription, switch nodes from the menu bar, and check your exit IP and live traffic on the dashboard. Barium supports System Proxy and per-app routing for TUN traffic. For a local proxy just for Git or a terminal session, use the separate Barium Lab build.
 
-**[Download](https://github.com/AliceWang-human/Barium/releases/latest)** · [v1.0.6 release notes](docs/releases/v1.0.6.md#english) · [Install](docs/guide.en.md) · [Releases](https://github.com/AliceWang-human/Barium/releases) · [Build from source](desktop/README.en.md)
+**[Download](https://github.com/AliceWang-human/Barium/releases/latest)** · [v1.0.7 release notes](docs/releases/v1.0.7.md#english) · [Install](docs/guide.en.md) · [Releases](https://github.com/AliceWang-human/Barium/releases) · [Build from source](desktop/README.en.md)
 
 Starting with [v1.0.4](docs/releases/v1.0.4.md#english), open **Tools → Barium** to read release notes, download updates, and install them when you're ready. If you're on an earlier version, install this release manually once.
 
@@ -36,7 +36,7 @@ With the main window hidden, you can connect, disconnect, pick a node, or switch
 
 ### Connect and disconnect
 
-These controls apply to the stable release of **Barium v1.0.6**. Both switches are off while disconnected. The first connection requires administrator approval.
+These controls apply to the stable release of **Barium v1.0.7**. Both switches are off while disconnected. The first connection requires administrator approval.
 
 | Use case | How to connect |
 | --- | --- |

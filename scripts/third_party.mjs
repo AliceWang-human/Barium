@@ -76,7 +76,10 @@ const goroot = go(['env', 'GOROOT'])
 const version = go(['env', 'GOVERSION'])
 const { coreName } = json(join(desktop, 'src/shared/mac-release.json'))
 const local = 'github.com/hacrubin/hacbox'
-const adapter = 'github.com/sagernet/sing-box'
+const adapters = new Map([
+  ['github.com/sagernet/sing-box', '../sing-box'],
+  ['github.com/sagernet/sing-tun', '../sing-tun']
+])
 const goModules = new Set()
 collect(version, goroot)
 for (const [file, cmd] of [[coreName, 'hacbox-core'], ['boreal-network', 'boreal-network']]) {
@@ -90,9 +93,12 @@ for (const [file, cmd] of [[coreName, 'hacbox-core'], ['boreal-network', 'boreal
   const deps = new Map()
   for (const dep of build.Deps) {
     if (dep.Path === `${local}/core-shared`) continue // Covered by LICENSE and NOTICE.
-    // with_clash_names.go adapts this one library in a temporary source tree.
-    if (dep.Replace && (dep.Path !== adapter || dep.Replace.Path !== '../sing-box')) {
+    // The release core must include both reviewed build-time adapters.
+    if (dep.Replace && (!adapters.has(dep.Path) || dep.Replace.Path !== adapters.get(dep.Path))) {
       throw new Error(`Review module replacement for ${dep.Path}`)
+    }
+    if (file === coreName && adapters.has(dep.Path) && !dep.Replace) {
+      throw new Error(`Missing macOS build adapter for ${dep.Path}`)
     }
     deps.set(dep.Path, dep.Version)
     goModules.add(`${dep.Path} ${dep.Version}`)
@@ -128,8 +134,9 @@ const index = [...components.keys()].sort().map(name => {
 const result = [
   'Barium for macOS — Third-party notices',
   'See LICENSE and NOTICE for Barium and its HacBox base. The bundled sing-box\n' +
-  'includes changes to its Clash API adapter. Chromium notices are supplied\n' +
-  'separately in LICENSES.chromium.html.',
+  'includes changes to its Clash API adapter. The bundled sing-tun has a\n' +
+  'Darwin dispatcher cleanup fix. Chromium notices are supplied separately\n' +
+  'in LICENSES.chromium.html.',
   'Components and document numbers\n\n' + index.join('\n'),
   ...entries.map(({ text, label }, i) => `${'='.repeat(72)}\n[${i + 1}]\n${label}\n\n${text}`)
 ].join('\n\n')

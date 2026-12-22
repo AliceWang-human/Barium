@@ -1,6 +1,6 @@
 // Run the desktop or Android build with HacBox's Clash API display names.
-// sing-box has no display-name registry. Adapt only the HTTP handlers
-// in a private build tree, leaving go.mod and the Go module cache untouched.
+// Apply the Clash API adapter and the Darwin TUN cleanup fix in a private
+// build tree, leaving the checkout and Go module cache untouched.
 package main
 
 import (
@@ -9,10 +9,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
 const singBox = "github.com/sagernet/sing-box"
+const singTun = "github.com/sagernet/sing-tun"
 
 // Preserve the public types of transports (XHTTP, VLESS Encryption, Realm)
 // and the upstream fallback for protocols that we do not register.
@@ -38,21 +40,25 @@ type edit struct {
 // Keep aliases at the HTTP boundary. The core, selector cache and history
 // continue to use stable tags, including when clients send an old raw tag.
 func patchClashFile(dir, file string, edits ...edit) error {
-	path := filepath.Join(dir, "experimental", "clashapi", file)
-	source, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	text := strings.ReplaceAll(string(source), "\r\n", "\n")
 	for _, e := range edits {
 		if strings.Contains(e.after, "controller.") {
 			edits = append(edits, edit{"import (", "import (\n\t\"github.com/hacrubin/hacbox/core-shared/controller\"", 1})
 			break
 		}
 	}
+	return patchFile(filepath.Join(dir, "experimental", "clashapi", file), edits...)
+}
+
+func patchFile(path string, edits ...edit) error {
+	source, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	file := filepath.Base(path)
+	text := strings.ReplaceAll(string(source), "\r\n", "\n")
 	for _, e := range edits {
 		if strings.Count(text, e.before) != e.count {
-			return fmt.Errorf("sing-box %s changed: review Clash API adapter at %q", file, e.before)
+			return fmt.Errorf("%s changed: review build adapter at %q", file, e.before)
 		}
 		text = strings.ReplaceAll(text, e.before, e.after)
 	}
@@ -61,6 +67,27 @@ func patchClashFile(dir, file string, edits ...edit) error {
 		return fmt.Errorf("format %s: %w", file, err)
 	}
 	return os.WriteFile(path, formatted, 0644)
+}
+
+// sing-tun adc31e26d330 creates an extra StopFD for the gVisor Darwin
+// dispatcher. NativeTun.Close only owns the first pipe. Drop this patch once
+// upstream closes the dispatcher's pipe and the lifecycle test passes.
+func patchDarwinTun(dir string) error {
+	return patchFile(filepath.Join(dir, "internal", "fdbased_darwin", "packet_dispatchers.go"),
+		edit{"import (", "// Barium modification: release the dispatcher stop pipe on Darwin.\nimport (\n\t\"sync\"\n", 1},
+		edit{"\tstopfd.StopFD\n", "\tstopfd.StopFD\n\tstopOnce sync.Once\n", 1},
+		edit{"func (d *recvMMsgDispatcher) release() {", `func (d *recvMMsgDispatcher) Stop() {
+	d.stopOnce.Do(d.StopFD.Stop)
+}
+
+func (d *recvMMsgDispatcher) release() {`, 1},
+		edit{"_ = d.poller.Close()\n\td.mgr.close()", `_ = d.poller.Close()
+	// An I/O error can end dispatch before the NIC calls Stop. Wait for
+	// a concurrent signal or suppress a late write to a recycled FD.
+	d.stopOnce.Do(func() {})
+	_ = d.StopFD.Close()
+	d.mgr.close()`, 1},
+	)
 }
 
 func extendProxyInfo(dir string) error {
@@ -163,6 +190,32 @@ func build() error {
 	}
 	if err := run(exec.Command("go", "mod", "edit", "-replace="+singBox+"=../sing-box")); err != nil {
 		return err
+	}
+	target := os.Getenv("HACBOX_TARGET_OS")
+	if target == "" {
+		target = runtime.GOOS
+	}
+	if module == "core-daemon" && target == "darwin" {
+		lookup := exec.Command("go", "list", "-mod=readonly", "-f", "{{.Module.Dir}}", singTun)
+		lookup.Stderr = os.Stderr
+		output, err := lookup.Output()
+		if err != nil {
+			return err
+		}
+		src := strings.TrimSpace(string(output))
+		if !filepath.IsAbs(src) {
+			return fmt.Errorf("cannot locate the pinned sing-tun module")
+		}
+		dst := filepath.Join(tmp, "sing-tun")
+		if err := os.CopyFS(dst, os.DirFS(src)); err != nil {
+			return err
+		}
+		if err := patchDarwinTun(dst); err != nil {
+			return err
+		}
+		if err := run(exec.Command("go", "mod", "edit", "-replace="+singTun+"=../sing-tun")); err != nil {
+			return err
+		}
 	}
 	return run(exec.Command(os.Args[1], os.Args[2:]...))
 }

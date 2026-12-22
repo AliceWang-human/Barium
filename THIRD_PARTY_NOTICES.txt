@@ -1,8 +1,9 @@
 Barium for macOS — Third-party notices
 
 See LICENSE and NOTICE for Barium and its HacBox base. The bundled sing-box
-includes changes to its Clash API adapter. Chromium notices are supplied
-separately in LICENSES.chromium.html.
+includes changes to its Clash API adapter. The bundled sing-tun has a
+Darwin dispatcher cleanup fix. Chromium notices are supplied separately
+in LICENSES.chromium.html.
 
 Components and document numbers
 
@@ -26,7 +27,7 @@ github.com/dgryski/go-camellia v0.0.0-20191119043421-69a8a13fb23d  [17]
 github.com/dgryski/go-metro v0.0.0-20180109044635-280f6062b5bc  [18]
 github.com/ebitengine/purego v0.10.0  [10]
 github.com/enfein/mieru/v3 v3.40.0  [19, 20, 21]
-github.com/fsnotify/fsnotify v1.9.0  [22]
+github.com/fsnotify/fsnotify v1.10.1  [22]
 github.com/fxamacker/cbor/v2 v2.9.0  [23]
 github.com/gaissmai/bart v0.26.1  [24]
 github.com/gaukas/godicttls v0.0.4  [25]
@@ -1575,7 +1576,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ========================================================================
 [22]
-github.com/fsnotify/fsnotify v1.9.0 / LICENSE
+github.com/fsnotify/fsnotify v1.10.1 / LICENSE
 
 Copyright © 2012 The Go Authors. All rights reserved.
 Copyright © fsnotify Authors. All rights reserved.
