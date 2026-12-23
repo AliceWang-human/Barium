@@ -78,7 +78,8 @@ const { coreName } = json(join(desktop, 'src/shared/mac-release.json'))
 const local = 'github.com/hacrubin/hacbox'
 const adapters = new Map([
   ['github.com/sagernet/sing-box', '../sing-box'],
-  ['github.com/sagernet/sing-tun', '../sing-tun']
+  ['github.com/sagernet/sing-tun', '../sing-tun'],
+  ['github.com/sagernet/sing-quic', '../sing-quic']
 ])
 const goModules = new Set()
 collect(version, goroot)
@@ -93,7 +94,7 @@ for (const [file, cmd] of [[coreName, 'hacbox-core'], ['boreal-network', 'boreal
   const deps = new Map()
   for (const dep of build.Deps) {
     if (dep.Path === `${local}/core-shared`) continue // Covered by LICENSE and NOTICE.
-    // The release core must include both reviewed build-time adapters.
+    // The release core must include all reviewed build-time adapters.
     if (dep.Replace && (!adapters.has(dep.Path) || dep.Replace.Path !== adapters.get(dep.Path))) {
       throw new Error(`Review module replacement for ${dep.Path}`)
     }
@@ -134,9 +135,10 @@ const index = [...components.keys()].sort().map(name => {
 const result = [
   'Barium for macOS — Third-party notices',
   'See LICENSE and NOTICE for Barium and its HacBox base. The bundled sing-box\n' +
-  'includes changes to its Clash API adapter. The bundled sing-tun has a\n' +
-  'Darwin dispatcher cleanup fix. Chromium notices are supplied separately\n' +
-  'in LICENSES.chromium.html.',
+  'includes changes to the Clash API, macOS process lookup and TCP stream\n' +
+  'lifecycle. The bundled sing-tun has a Darwin dispatcher cleanup fix,\n' +
+  'and sing-quic preserves Hysteria2 replies after TCP half-close.\n' +
+  'Chromium notices are supplied separately in LICENSES.chromium.html.',
   'Components and document numbers\n\n' + index.join('\n'),
   ...entries.map(({ text, label }, i) => `${'='.repeat(72)}\n[${i + 1}]\n${label}\n\n${text}`)
 ].join('\n\n')

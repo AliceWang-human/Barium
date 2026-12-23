@@ -6026,7 +6026,40 @@ func (s *Server) runUrlTestBatch(profileIDs []int64) (any, error) {
 	return s.runUrlTestBatchWithContext(context.Background(), profileIDs)
 }
 
+// macOS ordinary node tests should measure the same isolated path whether
+// launched from the dashboard or from the list. Preserve live sessions for
+// stateful endpoints and chains which can require a fixed port or login.
+func preferLiveProbe(p model.ProxyProfile) bool {
+	if runtime.GOOS != "darwin" || p.Config.DetourRef != "" {
+		return true
+	}
+	switch p.Config.Protocol {
+	case model.ProtocolWireGuard, model.ProtocolOpenConnect, model.ProtocolOpenVPN, model.ProtocolChain:
+		return true
+	}
+	return false
+}
+
+func (s *Server) setProbeDelay(id int64, delay int, original model.AppSettings) {
+	if !s.engine.IsRunning() {
+		return
+	}
+	tag := topology.NodeTag(id)
+	if runtime.GOOS == "darwin" && !original.PolicyGroupsEnabled && original.SelectedProfileId == id && original.OutboundMode != "DIRECT" {
+		// A single selected outbound is named proxy. A delayed result must
+		// never be published as the delay of a newly selected profile.
+		current := s.store.Settings()
+		if !current.PolicyGroupsEnabled && current.SelectedProfileId == id && current.OutboundMode != "DIRECT" {
+			tag = "proxy"
+		}
+	}
+	s.engine.SetOutboundDelay(tag, delay)
+}
+
 func (s *Server) runUrlTestBatchWithContext(probeCtx context.Context, profileIDs []int64) (any, error) {
+	if err := probeCtx.Err(); err != nil {
+		return nil, err
+	}
 	targets := make([]model.ProxyProfile, 0, len(profileIDs))
 	byTag := make(map[string]*model.ProxyProfile)
 	var tags []string
@@ -6045,7 +6078,7 @@ func (s *Server) runUrlTestBatchWithContext(probeCtx context.Context, profileIDs
 	settings := s.store.Settings()
 	// Fast path: when testing a single node that is already compiled inside the live running core,
 	// probe it directly so HistoryStorage & runtimeGroups refresh immediately with zero temporary box spin-up.
-	if len(targets) == 1 && s.engine.IsRunning() {
+	if len(targets) == 1 && preferLiveProbe(targets[0]) && s.engine.IsRunning() {
 		pid := targets[0].ID
 		liveTag := topology.NodeTag(pid)
 		pCtx, pCancel := context.WithTimeout(probeCtx, 6*time.Second)
@@ -6087,9 +6120,7 @@ func (s *Server) runUrlTestBatchWithContext(probeCtx context.Context, profileIDs
 			id := byTag[tag].ID
 			if cerr, failed := compileErrors[id]; failed {
 				s.store.SetProfileLatencyMemory(id, 0)
-				if s.engine.IsRunning() {
-					s.engine.SetOutboundDelay(topology.NodeTag(id), 0)
-				}
+				s.setProbeDelay(id, 0, settings)
 				results[id] = 0
 				s.broadcast("event/urlTestResult", map[string]any{
 					"profileId": id,
@@ -6139,9 +6170,7 @@ func (s *Server) runUrlTestBatchWithContext(probeCtx context.Context, profileIDs
 			}
 			id := target.ID
 			s.store.SetProfileLatencyMemory(id, r.LatencyMs)
-			if s.engine.IsRunning() {
-				s.engine.SetOutboundDelay(topology.NodeTag(id), r.LatencyMs)
-			}
+			s.setProbeDelay(id, r.LatencyMs, settings)
 			resMu.Lock()
 			results[id] = r.LatencyMs
 			resMu.Unlock()
@@ -6167,6 +6196,9 @@ func (s *Server) runUrlTestBatchWithContext(probeCtx context.Context, profileIDs
 			return s.engine.UrlTestBatch(ctx, raw, part, settings.UrlTestUrl, settings.UrlTestConcurrency, 5000, report)
 		}
 		err = runProbePartitions(ctx, tags, run, report)
+	}
+	if probeCtx.Err() != nil {
+		return nil, probeCtx.Err()
 	}
 	resMu.Lock()
 	hasResults := len(results) > 0

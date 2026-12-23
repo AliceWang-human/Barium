@@ -1,11 +1,13 @@
 // Run the desktop or Android build with HacBox's Clash API display names.
-// Apply the Clash API adapter and the Darwin TUN cleanup fix in a private
+// Apply the Clash API adapter and the Darwin networking fixes in a private
 // build tree, leaving the checkout and Go module cache untouched.
 package main
 
 import (
+	"embed"
 	"fmt"
 	"go/format"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +17,7 @@ import (
 
 const singBox = "github.com/sagernet/sing-box"
 const singTun = "github.com/sagernet/sing-tun"
+const singQUIC = "github.com/sagernet/sing-quic"
 
 // Preserve the public types of transports (XHTTP, VLESS Encryption, Realm)
 // and the upstream fallback for protocols that we do not register.
@@ -87,6 +90,73 @@ func (d *recvMMsgDispatcher) release() {`, 1},
 	d.stopOnce.Do(func() {})
 	_ = d.StopFD.Close()
 	d.mgr.close()`, 1},
+	)
+}
+
+// sing-quic 6fa4bb84d0bd exposes only Close on its Hysteria2 client.
+// A TCP FIN should finish the QUIC send side without cancelling the response
+// or releasing the parent stream slot. Leave those to the final Close.
+func patchDarwinHysteria2(dir string) error {
+	const anchor = "func (c *clientConn) Close() error {\n\tc.Stream.CancelRead(0)"
+	return patchFile(filepath.Join(dir, "hysteria2", "client.go"),
+		edit{anchor, `func (c *clientConn) CloseWrite() error {
+	return c.Stream.Close()
+}
+
+` + anchor, 1})
+}
+
+//go:embed macos
+var darwinFiles embed.FS
+
+func patchDarwinBox(dir string) error {
+	extra, err := fs.Sub(darwinFiles, "macos")
+	if err != nil {
+		return err
+	}
+	if err = os.CopyFS(dir, extra); err != nil {
+		return err
+	}
+	if err = patchFile(filepath.Join(dir, "common", "process", "searcher_darwin_shared.go"),
+		edit{"type darwinSnapshot struct {", "type darwinSnapshot struct {\n ports *bariumPortIndex", 1},
+		edit{"type darwinConnectionFinder struct {", "type darwinConnectionFinder struct {\n loads map[string]*bariumSnapshotLoad", 1},
+		edit{"clear(f.snapshots)", "clear(f.snapshots);clear(f.loads)", 1},
+		edit{"for attempt := range 2 {", "var rejected *bariumPortIndex; for range 2 {", 1},
+		edit{"f.loadSnapshot(networkName, attempt > 0)", "f.loadSnapshot(networkName, rejected)", 1},
+		edit{"entry, matchKind, err := matchDarwinConnectionEntry(snapshot.entries,", "rejected=snapshot.ports; entry, matchKind, err := matchDarwinConnectionEntry((*snapshot.ports)[source.Port()],", 1},
+		edit{`func (f *darwinConnectionFinder) loadSnapshot(network string, forceRefresh bool) (darwinSnapshot, bool, error) {
+	f.access.Lock()
+	defer f.access.Unlock()
+	if !forceRefresh {
+		if snapshot, loaded := f.snapshots[network]; loaded && time.Since(snapshot.createdAt) < f.ttl {
+			return snapshot, true, nil
+		}
+	}
+	snapshot, err := f.builder(network)
+	if err != nil {
+		return darwinSnapshot{}, false, err
+	}
+	f.snapshots[network] = snapshot
+	return snapshot, false, nil
+}`, "", 1},
+	); err != nil {
+		return err
+	}
+	const handshakeFailure = `if !done.Swap(true) {
+		if onClose != nil {
+			onClose(err)
+		}
+	}
+	common.Close(source, destination)
+	if !direction {`
+	return patchFile(filepath.Join(dir, "route", "conn.go"),
+		edit{"var done atomic.Bool\n\tif closed, _ := m.kickWriteHandshake", "done := newBariumTCP(conn, remoteConn)\n if closed, _ := m.kickWriteHandshake", 1},
+		edit{"done *atomic.Bool, onClose N.CloseHandlerFunc) {\n\t_, err := bufio.CopyWithIncreateBuffer(destination,", "done *bariumTCP, onClose N.CloseHandlerFunc) {\n _, err := bufio.CopyWithIncreateBuffer(done.writer(destination, direction),", 1},
+		edit{"done *atomic.Bool, onClose N.CloseHandlerFunc) {\n\tif err != nil {", "done *bariumTCP, onClose N.CloseHandlerFunc) {\n if err==nil { done.halfClose() }\n if err != nil {", 1},
+		edit{"if done.Swap(true) {\n\t\tif onClose != nil {", "if done.Swap(true) {\n done.stop()\n if onClose != nil {", 1},
+		edit{"done *atomic.Bool, onClose N.CloseHandlerFunc) (bool, bool)", "done *bariumTCP, onClose N.CloseHandlerFunc) (bool, bool)", 1},
+		edit{"_, err = destinationWriter.Write(payload.Bytes())", "_, err = done.writer(destinationWriter,direction).Write(payload.Bytes())", 1},
+		edit{handshakeFailure, "done.stop()\n" + handshakeFailure, 1},
 	)
 }
 
@@ -196,25 +266,34 @@ func build() error {
 		target = runtime.GOOS
 	}
 	if module == "core-daemon" && target == "darwin" {
-		lookup := exec.Command("go", "list", "-mod=readonly", "-f", "{{.Module.Dir}}", singTun)
-		lookup.Stderr = os.Stderr
-		output, err := lookup.Output()
-		if err != nil {
+		if err := patchDarwinBox(filepath.Join(tmp, "sing-box")); err != nil {
 			return err
 		}
-		src := strings.TrimSpace(string(output))
-		if !filepath.IsAbs(src) {
-			return fmt.Errorf("cannot locate the pinned sing-tun module")
-		}
-		dst := filepath.Join(tmp, "sing-tun")
-		if err := os.CopyFS(dst, os.DirFS(src)); err != nil {
-			return err
-		}
-		if err := patchDarwinTun(dst); err != nil {
-			return err
-		}
-		if err := run(exec.Command("go", "mod", "edit", "-replace="+singTun+"=../sing-tun")); err != nil {
-			return err
+		for _, dep := range []struct {
+			path  string
+			patch func(string) error
+		}{{singTun, patchDarwinTun}, {singQUIC, patchDarwinHysteria2}} {
+			lookup := exec.Command("go", "list", "-mod=readonly", "-m", "-f", "{{.Dir}}", dep.path)
+			lookup.Stderr = os.Stderr
+			output, err := lookup.Output()
+			if err != nil {
+				return err
+			}
+			src := strings.TrimSpace(string(output))
+			if !filepath.IsAbs(src) {
+				return fmt.Errorf("cannot locate the pinned %s module", dep.path)
+			}
+			name := filepath.Base(dep.path)
+			dst := filepath.Join(tmp, name)
+			if err := os.CopyFS(dst, os.DirFS(src)); err != nil {
+				return err
+			}
+			if err := dep.patch(dst); err != nil {
+				return err
+			}
+			if err := run(exec.Command("go", "mod", "edit", "-replace="+dep.path+"=../"+name)); err != nil {
+				return err
+			}
 		}
 	}
 	return run(exec.Command(os.Args[1], os.Args[2:]...))

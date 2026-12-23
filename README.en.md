@@ -19,7 +19,7 @@
 
 Import a subscription, switch nodes from the menu bar, and check your exit IP and live traffic on the dashboard. Barium supports System Proxy and per-app routing for TUN traffic. For a local proxy just for Git or a terminal session, use the separate Barium Lab build.
 
-**[Download](https://github.com/AliceWang-human/Barium/releases/latest)** · [v1.0.7 release notes](docs/releases/v1.0.7.md#english) · [Install](docs/guide.en.md) · [Releases](https://github.com/AliceWang-human/Barium/releases) · [Build from source](desktop/README.en.md)
+**[Download](https://github.com/AliceWang-human/Barium/releases/latest)** · [v1.0.8 RC1 preview notes](docs/releases/v1.0.8-rc.1.md#english) · [v1.0.7 release notes](docs/releases/v1.0.7.md#english) · [Install](docs/guide.en.md) · [Releases](https://github.com/AliceWang-human/Barium/releases) · [Build from source](desktop/README.en.md)
 
 Starting with [v1.0.4](docs/releases/v1.0.4.md#english), open **Tools → Barium** to read release notes, download updates, and install them when you're ready. If you're on an earlier version, install this release manually once.
 

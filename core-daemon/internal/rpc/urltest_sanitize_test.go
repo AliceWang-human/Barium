@@ -6,6 +6,7 @@ import (
 	"net"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/engine"
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
@@ -53,6 +54,7 @@ func TestUrlTestResultEventDoesNotLeakAddressOrNodeName(t *testing.T) {
 
 	var outBuf bytes.Buffer
 	cc := &clientConn{writer: &outBuf, authed: true}
+	defer cc.closeAsync()
 	srv := &Server{
 		store:   st,
 		engine:  engine.New(dataDir, t.TempDir()),
@@ -63,6 +65,13 @@ func TestUrlTestResultEventDoesNotLeakAddressOrNodeName(t *testing.T) {
 		t.Fatalf("runUrlTestBatch failed: %v", err)
 	}
 
+	// The result is broadcast asynchronously. Queue a zero-byte barrier after
+	// it so the drainer finishes writing before we inspect the buffer.
+	select {
+	case <-cc.enqueueNotification(nil, true, srv.stopCh, true):
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out draining probe notifications")
+	}
 	lines := strings.Split(strings.TrimSpace(outBuf.String()), "\n")
 	var foundEvent bool
 	for _, line := range lines {

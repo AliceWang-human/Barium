@@ -25,7 +25,7 @@ exec /usr/bin/sandbox-exec -D ROOT="$TMPDIR" -D HOME="$HOME" -p '(version 1)
 FENCE
 chmod 700 "$scratch/fence"
 tags=with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_openvpn,with_openconnect,with_tailscale
-cases='^Test(Mac.*|PerAppScopeInRuntimeBuilders|StoreSaveProfileAndRuleRollbackOnWriteFailure|StoreChainRemapDoesNotMutateHeldSnapshotOrRollbackCopy|EnvelopeEncryptDecryptAndCrossPlatformMerge|WebDAVRoundTrip|LegacyNullSnapshotProjectsTargetModeList|MergeSettingsClearsExplicitEmptyPerAppListsAndProjectsMode|ImportBackupMixedPortConflictPreservesControllerSecret|LabDefaultAndImportedDeviceSettings|EffectiveSysProxyBypassIsolatesActiveProfile|SystemProxyToggleRollsBackOnDriverFailure|CombinedPerAppModeAndListUpdateSurvivesCloudSync|RefreshSkipsCoreReloadWhenEffectiveConfigUnchanged|RefreshPreservesExistingNodesWhenProxyProviderReturns503|RefreshDiscardsStaleResponseWhenGroupEditedMidFlight|PolicySelectionBackgroundRefresh|RefreshRetainsNodeTraffic|SubscriptionTrafficWaitsForCommit|InvalidOnlyRefreshRejectedAndPreservesWorkingNodes|YAMLRefreshZeroValidNodesPreservesExisting|ProviderEmptyNodesRefreshPreservesExisting|PartialProviderFailurePreservesScopedGroupAndOldNodes)$'
+cases='^Test(Mac.*|UrlTestResultEventDoesNotLeakAddressOrNodeName|PerAppScopeInRuntimeBuilders|StoreSaveProfileAndRuleRollbackOnWriteFailure|StoreChainRemapDoesNotMutateHeldSnapshotOrRollbackCopy|EnvelopeEncryptDecryptAndCrossPlatformMerge|WebDAVRoundTrip|LegacyNullSnapshotProjectsTargetModeList|MergeSettingsClearsExplicitEmptyPerAppListsAndProjectsMode|ImportBackupMixedPortConflictPreservesControllerSecret|LabDefaultAndImportedDeviceSettings|EffectiveSysProxyBypassIsolatesActiveProfile|SystemProxyToggleRollsBackOnDriverFailure|CombinedPerAppModeAndListUpdateSurvivesCloudSync|RefreshSkipsCoreReloadWhenEffectiveConfigUnchanged|RefreshPreservesExistingNodesWhenProxyProviderReturns503|RefreshDiscardsStaleResponseWhenGroupEditedMidFlight|PolicySelectionBackgroundRefresh|RefreshRetainsNodeTraffic|SubscriptionTrafficWaitsForCommit|InvalidOnlyRefreshRejectedAndPreservesWorkingNodes|YAMLRefreshZeroValidNodesPreservesExisting|ProviderEmptyNodesRefreshPreservesExisting|PartialProviderFailurePreservesScopedGroupAndOldNodes)$'
 cases="$cases|"'^Test(BackgroundHandoff.*|BackgroundShutdownOwnership|DegradedController.*|WireGuard.*|AmneziaWireGuardImport|SingBoxRoute.*|ImportedSingBoxRulesMatchOriginalConditions|RefreshPreservesSingBoxRuleScope|ProcessRulesNeverBecomeGlobalDNSPolicy|InvertedRules.*|SingBox1146DesktopConfigsAndPerAppRules|TailscaleSingBoxEngineValidation)$'
 cases="$cases|"'^Test(FindProcess|SniffTrigger|DnsTimeout|DoHFallbackBatchIsolation|Campus|CustomDns|IPv6Probe|ProbeIPv6|IPv4OnlyAdaptedDNS|StopWith|StopTimeout|CallWithTimeout|CloseBox|DrainTraffic|TrafficTracker|EngineStopIdempotent|RPCCleanup)'
 # Stage sources and rule fixtures inside the sandbox. The installed application
@@ -33,7 +33,7 @@ cases="$cases|"'^Test(FindProcess|SniffTrigger|DnsTimeout|DoHFallbackBatchIsolat
 mkdir -p "$scratch/src"
 cp -R core-shared core-daemon app "$scratch/src/"
 mkdir -p "$scratch/src/scripts"
-cp scripts/with_clash_names.go "$scratch/src/scripts/"
+cp -R scripts/with_clash_names.go scripts/macos "$scratch/src/scripts/"
 (
   cd "$scratch/src/core-shared"
   echo "=== shared subscription rules and controller ==="
@@ -53,8 +53,8 @@ cp scripts/with_clash_names.go "$scratch/src/scripts/"
   echo "=== macOS packaged TUN and rule-set lifecycles ==="
   HACBOX_TARGET_OS=darwin go run ../scripts/with_clash_names.go go test \
     -mod=readonly -trimpath -timeout=90s -exec "$scratch/fence" -count=3 -shuffle=on -v \
-    -tags "$tags,mac_release,barium_patched_tun" \
-    -run '^TestMac(TunDispatcher|RuleSetWatcher|QUICSendPolicy)' ./internal/engine ./cmd/hacbox-core
+    -tags "$tags,mac_release,barium_patched_tun,barium_patched_quic" \
+    -run '^TestMac(TunDispatcher|RuleSetWatcher|QUICSendPolicy|Snapshot|TCP|Hysteria2HalfClose)' github.com/sagernet/sing-box/common/process github.com/sagernet/sing-box/route ./internal/engine ./cmd/hacbox-core
   for edition in release lab; do
     echo "=== $edition ==="
     tests=("${packages[@]}")

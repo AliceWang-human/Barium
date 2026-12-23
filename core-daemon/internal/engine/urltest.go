@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"runtime"
 	"runtime/debug"
 	"sync"
 	"time"
@@ -66,7 +67,9 @@ func (e *Engine) UrlTestBatch(
 	}()
 	defer func() {
 		cancel()
-		debug.FreeOSMemory()
+		if len(tags) > 1 || runtime.GOOS != "darwin" {
+			debug.FreeOSMemory()
+		}
 	}()
 
 	opts, err := parseSingBoxOptions(batchCtx, configJson)
@@ -157,8 +160,9 @@ func (e *Engine) UrlTestBatch(
 		return failed
 	}
 
-	// Single-node tests skip Wave 2 retry so a dead node returns in 1x timeout (~5s) instead of 10s.
-	allowRetry := len(tags) > 1
+	// On macOS the same transient failure deserves the same bounded retry
+	// from both entry points, including a batch filtered to just one node.
+	allowRetry := len(tags) > 1 || runtime.GOOS == "darwin"
 	retryList := runPass(tags, concurrency, timeoutMs, allowRetry)
 	if len(retryList) > 0 && batchCtx.Err() == nil {
 		// Only retry a small handful (<= 8) of potentially transient timeouts concurrently (~3.5s cap).
@@ -290,6 +294,7 @@ func measureHttpRtt(ctx context.Context, link string, detour N.Dialer, progress 
 		}
 
 		var (
+			traceMu      sync.Mutex
 			wroteHeaders time.Time
 			firstByte    time.Time
 			reqStart     = time.Now()
@@ -302,8 +307,8 @@ func measureHttpRtt(ctx context.Context, link string, detour N.Dialer, progress 
 					progress.stage.Store("HTTP response")
 				}
 			},
-			WroteHeaders:         func() { wroteHeaders = time.Now() },
-			GotFirstResponseByte: func() { firstByte = time.Now() },
+			WroteHeaders:         func() { traceMu.Lock(); wroteHeaders = time.Now(); traceMu.Unlock() },
+			GotFirstResponseByte: func() { traceMu.Lock(); firstByte = time.Now(); traceMu.Unlock() },
 		}
 
 		req, reqErr := http.NewRequestWithContext(httptrace.WithClientTrace(attemptCtx, trace), http.MethodGet, link, nil)
@@ -335,11 +340,12 @@ func measureHttpRtt(ctx context.Context, link string, detour N.Dialer, progress 
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
 		}
-		end := firstByte
+		traceMu.Lock()
+		start, end := wroteHeaders, firstByte
+		traceMu.Unlock()
 		if end.IsZero() {
 			end = time.Now()
 		}
-		start := wroteHeaders
 		if start.IsZero() {
 			start = reqStart
 		}
