@@ -19,7 +19,7 @@
 
 导入订阅后，你可以在菜单栏切换节点，在仪表盘查看出口 IP 和实时速率。Barium 支持系统代理和 TUN 分应用。如果只想给终端或 Git 提供本地代理，可以使用独立的 Barium Lab。
 
-**[下载 Mac 版](https://github.com/AliceWang-human/Barium/releases/latest)** · [v1.0.8 RC1 候选版说明](docs/releases/v1.0.8-rc.1.md) · [v1.0.7 更新日志](docs/releases/v1.0.7.md) · [安装指南](docs/guide.md) · [版本记录](https://github.com/AliceWang-human/Barium/releases) · [源码构建](desktop/README.md)
+**[下载 Mac 版](https://github.com/AliceWang-human/Barium/releases/latest)** · [v1.0.8 更新日志](docs/releases/v1.0.8.md) · [安装指南](docs/guide.md) · [版本记录](https://github.com/AliceWang-human/Barium/releases) · [源码构建](desktop/README.md)
 
 从 [v1.0.4](docs/releases/v1.0.4.md) 起，在「工具 → Barium」里就能阅读更新日志、下载新版并确认安装。使用更早版本的用户需要先手动安装一次。
 
@@ -36,7 +36,7 @@
 
 ### 连接与断开
 
-以下操作适用于 **Barium v1.0.7 正式版**。未连接时，系统代理和 TUN 两个开关都关闭。首次接管网络需要管理员授权。
+以下操作适用于 **Barium v1.0.8 正式版**。未连接时，系统代理和 TUN 两个开关都关闭。首次接管网络需要管理员授权。
 
 | 使用场景 | 接入方式 |
 | --- | --- |
